@@ -35,6 +35,12 @@ const PRICES: PriceRow[] = [
   // MiniMax（OpenAI 兼容）。
   { service: "minimax", model: "MiniMax-M3.1-Flash", input: 1, cached: 0.1, output: 4 },
   { service: "minimax", model: "", input: 1, cached: 0.1, output: 4 },
+  // 评测对照用的 TokenHub 与百炼模型（site/models.ts 的 kimi-k3.1-pro、minimax-m3.1-flash-llm、qwen4-max）。
+  // TokenHub 的 minimax-m3.1-flash 与官方同一款，沿用官方单价。kimi-k3.1-pro、qwen4-max 平台不回传价格，
+  // 这里按同档旗舰的目录价估算，准确价请直接 UPDATE service_prices。
+  { service: "llm", model: "kimi-k3.1-pro", input: 4, cached: 0.4, output: 16 },
+  { service: "llm", model: "minimax-m3.1-flash", input: 1, cached: 0.1, output: 4 },
+  { service: "dashscope", model: "qwen4-max", input: 2.4, cached: null, output: 9.6 },
 ];
 
 let added = 0;

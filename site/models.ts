@@ -102,6 +102,24 @@ export const PRESETS: Record<string, ModelPreset> = {
     service: "dashscope", model: "glm-5.3", baseUrlEnv: "DASHSCOPE_BASE_URL", apiKeyEnv: "DASHSCOPE_API_KEY",
     extra: { thinking: { type: "enabled" } }, reasoningTokens: 12000, jsonMode: true,
   },
+  // 下面三个是评测对照用的预设，只用来在「评测前沿」同批比评分质量，不参与线上流程。
+  // 百炼上的 kimi 与 MiniMax 本账号未开通（400 product not activated），所以这两个走 TokenHub，service 写 llm。
+  // Kimi K3.1 Pro：只接受 temperature=1，评分步骤的温度靠 scoreCall 覆盖（其余调用不限温度）。
+  "kimi-k3.1-pro": {
+    service: "llm", model: "kimi-k3.1-pro", baseUrlEnv: "LLM_BASE_URL", apiKeyEnv: "LLM_API_KEY",
+    extra: { thinking: { type: "enabled" } }, reasoningTokens: 12000, jsonMode: true,
+    scoreCall: { temperature: 1, maxTokens: 4096, timeoutMs: 180_000 },
+  },
+  // 同一个 MiniMax-M3.1-Flash，走 TokenHub（线上第一道备用走官方端点，名字已被 minimax-m3.1-flash 占用）。
+  "minimax-m3.1-flash-llm": {
+    service: "llm", model: "minimax-m3.1-flash", baseUrlEnv: "LLM_BASE_URL", apiKeyEnv: "LLM_API_KEY",
+    extra: { reasoning_effort: "low" }, reasoningTokens: 4000, jsonMode: true,
+  },
+  // 百炼上的 Qwen4-Max（旗舰，默认就带思考）。
+  "qwen4-max": {
+    service: "dashscope", model: "qwen4-max", baseUrlEnv: "DASHSCOPE_BASE_URL", apiKeyEnv: "DASHSCOPE_API_KEY",
+    reasoningTokens: 12000, jsonMode: true,
+  },
 };
 
 /**
