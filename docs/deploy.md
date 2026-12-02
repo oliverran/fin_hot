@@ -109,6 +109,15 @@ cloudflared 会在 `X-Forwarded-For` 里带上访客地址，`TRUST_PROXY=true` 
 
 ### 更新
 
+#### 2026-12-02 · 「机会」扩充美股名单，新增 A 股候选与方向清单
+
+没有数据库迁移、没有新增环境变量、没有配置改动。
+
+1. 给模型的资料多了两份：A 股候选名单（`cnCandidates`，各行业按市值取龙头，最多 100 只，取自编年史快照的逐股记录）与方向清单（`directions`，行业包 `topics.json` 里 `group: "field"` 的方向名）。
+2. 提示词 `industry/prompts/opportunity.md` 相应调整：A 股优先从候选名单里挑，也可用资讯里更贴切的真实 A 股；美股仍只能从白名单里选；并要求几条机会分散在不同方向。标的落库前仍按 A 股全量清单与美股白名单核对，编造或清单外的标的照旧丢弃。
+3. 美股白名单从 `modules/opportunities/backend/opportunities.ts` 抽到同目录的 `us-universe.ts`，从原来 18 只 AI/半导体名字扩到 38 只，以大盘科技为主，同时覆盖金融、医药、消费、能源等板块。
+4. 更新按常规步骤 `git pull && docker compose build`，停 `api worker web`、`docker compose run --rm setup`、`docker compose up -d`；本次涉及 `api`（后台机会页）与 `worker`（生成机会）两个服务。没有迁移可跳过 `setup`。只影响之后新生成的机会，已有条目不变；想立即看到效果可在后台「机会」页手动重跑一次，复核标的分散在不同方向、不再集中在半导体/AI。
+
 #### 2026-11-27 · 评测对照的 DeepSeek 预设改走阿里云百炼，并补对照模型
 
 没有数据库迁移、没有新增环境变量。

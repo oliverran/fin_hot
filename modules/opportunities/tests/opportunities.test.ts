@@ -23,11 +23,15 @@ const source = `opp-${T}`;
 
 // 假模型：每个测试换一份回答（模型要的 JSON 放进 choices 里），hits 数清调用次数。
 let payload: unknown = { opportunities: [] };
-const provider = await stub(() => ({
-  id: "local",
-  choices: [{ message: { content: JSON.stringify(payload) } }],
-  usage: { prompt_tokens: 1, completion_tokens: 1 },
-}));
+let lastBody = "";
+const provider = await stub((_hit, req) => {
+  lastBody = req.body;
+  return {
+    id: "local",
+    choices: [{ message: { content: JSON.stringify(payload) } }],
+    usage: { prompt_tokens: 1, completion_tokens: 1 },
+  };
+});
 pointModels(provider.url, ["deepseek-flash"]);
 
 before(async () => {
@@ -105,6 +109,9 @@ test("生成：标的按真实清单核对、编造与重复的丢掉，依据�
   assert.equal(first.date, today);
   assert.equal(first.written, 2);
   assert.equal(first.model, "deepseek-flash");
+  // 请求里带上 A 股候选名单（各行业按市值取龙头），供模型优先从真实标的里挑。
+  assert.ok(lastBody.includes("600519.SH 贵州茅台 白酒"));
+  assert.ok(lastBody.includes("000001.SZ 平安银行 银行"));
 
   const rows = await sql<{ seq: number; direction: string; title: string; symbols: unknown; evidence: unknown; model: string }[]>`
     SELECT seq, direction, title, symbols, evidence, model FROM opportunities ORDER BY seq`;

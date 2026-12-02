@@ -10,7 +10,9 @@ import { promptText, promptVersion } from "@aihot/backend/editorial/prompts";
 import { chatJson } from "@aihot/backend/providers/llm";
 import { completeReceipt } from "@aihot/backend/providers/receipts";
 import { chronicleNews } from "@aihot/backend/publication/chronicle";
+import { TOPICS } from "@aihot/backend/publication/topics";
 import { companyRecords, latestMarketDay, type CompanyRecord, type MarketDay } from "./snapshots.ts";
+import { US_UNIVERSE } from "./us-universe.ts";
 
 /** 一天最多几条机会。 */
 export const LIMIT = 5;
@@ -18,6 +20,10 @@ export const LIMIT = 5;
 const RETENTION_DAYS = 30;
 /** 取最近几天的新闻给模型作依据。 */
 const NEWS_DAYS = 3;
+/** 方向清单（行业包 topics.json 里 field 组）：作为「覆盖清单」给模型，让机会分散在不同方向。 */
+const DIRECTIONS = TOPICS.filter((t) => t.group === "field").map((t) => t.name);
+/** 给模型的 A 股候选名单条数上限（每个行业取市值最大的一只）。 */
+const CN_CANDIDATES = 100;
 
 export const OPPORTUNITY_VERSION = promptVersion("opportunity");
 
@@ -44,16 +50,6 @@ export interface OpportunityCard {
   evidence: OpportunityEvidence[];
 }
 export interface OpportunityDay { date: string; cards: OpportunityCard[] }
-
-/** 美股常见大盘白名单：模型只能从这里选美股标的，避免编出不存在或冷门的代码。 */
-const US_UNIVERSE: ReadonlyArray<{ code: string; name: string }> = [
-  { code: "AAPL", name: "苹果" }, { code: "MSFT", name: "微软" }, { code: "NVDA", name: "英伟达" },
-  { code: "GOOGL", name: "谷歌" }, { code: "AMZN", name: "亚马逊" }, { code: "META", name: "Meta" },
-  { code: "AVGO", name: "博通" }, { code: "TSM", name: "台积电" }, { code: "AMD", name: "超威半导体" },
-  { code: "TSLA", name: "特斯拉" }, { code: "QCOM", name: "高通" }, { code: "ORCL", name: "甲骨文" },
-  { code: "CRM", name: "赛富时" }, { code: "ADBE", name: "Adobe" }, { code: "NFLX", name: "奈飞" },
-  { code: "MU", name: "美光" }, { code: "INTC", name: "英特尔" }, { code: "SMCI", name: "超微电脑" },
-];
 
 const SymbolSchema = z.object({
   code: z.string().catch(""),
@@ -159,6 +155,25 @@ export async function opportunityAdmin(days = 7): Promise<BeforeJson<AdminOpport
   return { days: Math.min(Math.max(1, days), 90), updatedAt: rows[0]?.created_at ?? null, total: rows.length, items };
 }
 
+/**
+ * A 股候选名单：每个行业取市值最大的一只，再整体按市值倒序，最多 CN_CANDIDATES 只。
+ * 快照里只有逐股的代码/名称/行业/估值，没有逐股热度，这里用市值当流动性与关注度的代理，
+ * 并按行业取样，避免名单集中在少数板块；给模型是为了让它优先从真实 A 股里选，而不是只依赖美股白名单。
+ */
+function cnCandidates(records: readonly CompanyRecord[]): string[] {
+  const leaders = new Map<string, CompanyRecord>();
+  for (const r of records) {
+    if (r.marketValue === null) continue;
+    const key = r.industry || "其他";
+    const current = leaders.get(key);
+    if (!current || (current.marketValue ?? 0) < r.marketValue) leaders.set(key, r);
+  }
+  return [...leaders.values()]
+    .sort((a, b) => (b.marketValue ?? 0) - (a.marketValue ?? 0))
+    .slice(0, CN_CANDIDATES)
+    .map((r) => `${r.code} ${r.name}${r.industry ? ` ${r.industry}` : ""}`);
+}
+
 /** 标的核对表：A 股按全量清单的代码（含后缀与裸代码）与名称，美股按白名单。 */
 function symbolIndex(records: CompanyRecord[]) {
   const byCode = new Map<string, CompanyRecord>();
@@ -217,7 +232,9 @@ export async function generateOpportunities(reason?: string): Promise<AdminOppor
   const user = JSON.stringify({
     date,
     market: market ? marketBackground(market) : null,
+    cnCandidates: cnCandidates(records),
     usUniverse: US_UNIVERSE.map((s) => `${s.code} ${s.name}`),
+    directions: DIRECTIONS,
     news: news.map((n, i) => ({ i: i + 1, date: n.date, source: names.get(n.id) ?? "", title: n.title })),
   });
 
