@@ -743,3 +743,33 @@ export interface AdminModelEval {
   /** 成本口径与缺价的说明，页面直接照抄。 */
   note: string;
 }
+
+// Analogs (以史为鉴)
+
+/** 一只美股个股的日线在本模块库里的覆盖情况。 */
+export interface AdminAnalogStock {
+  code: string;
+  name: string;
+  /** 腾讯接口代码（usAAPL.OQ），用来核对取到的是哪一家的行情。 */
+  tencent: string;
+  /** 库里已有的交易日数。 */
+  days: number;
+  /** 最早 / 最晚的交易日（YYYY-MM-DD）；还没有数据时是 null。 */
+  first: string | null;
+  last: string | null;
+}
+
+/** 后台「以史为鉴」页：美股个股日线在本模块库里的覆盖。 */
+export interface AdminAnalogs {
+  /** 最近一次落库的时间（ISO）；还没有数据时是 null。 */
+  updatedAt: Timestamp | null;
+  stocks: AdminAnalogStock[];
+}
+
+/** 手动刷新（POST /api/admin/analogs/refresh）的结果。 */
+export interface AdminAnalogRefresh {
+  /** 刷新的标的数。 */
+  stocks: number;
+  /** 写入的日线条数。 */
+  bars: number;
+}

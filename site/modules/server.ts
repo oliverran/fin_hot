@@ -5,5 +5,6 @@ import analytics from "@aihot/analytics/server";
 import costs from "@aihot/costs/server";
 import opportunities from "@aihot/opportunities/server";
 import modelEval from "@aihot/model-eval/server";
+import analogs from "@aihot/analogs/server";
 
-export const SERVER_MODULES: readonly ServerModule[] = [chronicle, analytics, costs, opportunities, modelEval];
+export const SERVER_MODULES: readonly ServerModule[] = [chronicle, analytics, costs, opportunities, modelEval, analogs];
