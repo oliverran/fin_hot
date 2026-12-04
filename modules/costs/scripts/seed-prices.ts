@@ -41,6 +41,9 @@ const PRICES: PriceRow[] = [
   { service: "llm", model: "kimi-k3.1-pro", input: 4, cached: 0.4, output: 16 },
   { service: "llm", model: "minimax-m3.1-flash", input: 1, cached: 0.1, output: 4 },
   { service: "dashscope", model: "qwen4-max", input: 2.4, cached: null, output: 9.6 },
+  // 评测对照用的 MiniMax M4（site/models.ts 的 minimax-m4-low/high/max）。官方国际 API 目录价
+  // $0.80 / $3.10 输入输出、$0.05 缓存命中，按约 7.1 折人民币；三档同一个模型同一价。
+  { service: "minimax", model: "MiniMax-M4", input: 5.7, cached: 0.35, output: 22 },
 ];
 
 let added = 0;

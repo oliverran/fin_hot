@@ -120,6 +120,22 @@ export const PRESETS: Record<string, ModelPreset> = {
     service: "dashscope", model: "qwen4-max", baseUrlEnv: "DASHSCOPE_BASE_URL", apiKeyEnv: "DASHSCOPE_API_KEY",
     reasoningTokens: 12000, jsonMode: true,
   },
+  // MiniMax M4（2026-12-03 发布的旗舰，1M 上下文）。官方强制 adaptive thinking：关不掉思考，
+  // 传 thinking:{type:"disabled"} 或 reasoning_effort:"none" 直接 400；只能调思考强度，取值
+  // low/medium/high/xhigh/max，省略即 max。下面三档是评测对照用的预设，走官方 MiniMax 端点（MINIMAX_*），
+  // 只用来在「评测前沿」看思考强度对判分质量与成本的影响，不参与线上流程。思考 token 计入输出额度，给足上限。
+  "minimax-m4-low": {
+    service: "minimax", model: "MiniMax-M4", baseUrlEnv: "MINIMAX_BASE_URL", apiKeyEnv: "MINIMAX_API_KEY",
+    extra: { reasoning_effort: "low" }, reasoningTokens: 8000, jsonMode: true,
+  },
+  "minimax-m4-high": {
+    service: "minimax", model: "MiniMax-M4", baseUrlEnv: "MINIMAX_BASE_URL", apiKeyEnv: "MINIMAX_API_KEY",
+    extra: { reasoning_effort: "high" }, reasoningTokens: 16000, jsonMode: true,
+  },
+  "minimax-m4-max": {
+    service: "minimax", model: "MiniMax-M4", baseUrlEnv: "MINIMAX_BASE_URL", apiKeyEnv: "MINIMAX_API_KEY",
+    extra: { reasoning_effort: "max" }, reasoningTokens: 32000, jsonMode: true,
+  },
 };
 
 /**
