@@ -1,11 +1,12 @@
 // 以史为鉴页：把某只标的最近 N 个交易日的走势当模板，在它自己的历史里找出同样 N 日走势最像的若干区间，
-// 统计这些区间之后 H 个交易日收涨的比例，并与「全历史无条件基准」并列展示。
-// 数据来自 /api/analogs（纯收盘价计算，不涉及模型与资讯），打开这一页不触发任何模型调用。
-// 结果只是历史样本的描述性统计，不是对未来涨跌的预测，样本量偏小时尤其不可外推。
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+// 统计这些区间之后 H 个交易日收涨的比例，并把当前窗口与各历史区间画成对照图。
+// 数据来自 /api/analogs（纯价格计算，不涉及模型与资讯），打开这一页不触发任何模型调用。
+// 结果只是历史样本的描述性统计，不是对未来涨跌的预测；「全历史基准」收在按需展开的对照里，样本量偏小时尤其不可外推。
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { AnalogChart, type ChartSegment } from "../chart.tsx";
 import { PhoneBar } from "@aihot/web/components/shell/PhoneBar";
 import type { Screen } from "@aihot/web/components/shell/screens";
-import { Select } from "@aihot/web/components/ui/Controls";
+import { IconChevronDown, IconClose, IconSearch } from "@aihot/web/components/icons";
 import { Kicker } from "@aihot/web/components/ui/Kicker";
 import { PillTabs } from "@aihot/web/components/ui/Tabs";
 
@@ -47,7 +48,22 @@ interface AnalogResult {
   baseline: Outcome;
 }
 
-interface AnalogResponse { instrument: Instrument; result: AnalogResult | null }
+/** 画图用的日线切片：当前窗口与各相似区间（与 result.matches 同序）。 */
+interface AnalogChartData { candle: boolean; current: ChartSegment; matches: ChartSegment[] }
+
+interface AnalogResponse { instrument: Instrument; result: AnalogResult | null; chart: AnalogChartData | null }
+
+/** 标的按「A 股 → 美股、指数 → 个股」分组，与国际惯例一致。 */
+const GROUPS = [
+  { key: "cn-index", label: "A 股指数", test: (item: Instrument) => item.market === "cn" && item.kind === "index" },
+  { key: "cn-stock", label: "A 股个股", test: (item: Instrument) => item.market === "cn" && item.kind === "stock" },
+  { key: "us-index", label: "美股指数", test: (item: Instrument) => item.market === "us" && item.kind === "index" },
+  { key: "us-stock", label: "美股个股", test: (item: Instrument) => item.market === "us" && item.kind === "stock" },
+] as const;
+
+function groupInstruments(list: Instrument[]) {
+  return GROUPS.map((group) => ({ ...group, items: list.filter(group.test) })).filter((group) => group.items.length > 0);
+}
 
 function pct(value: number, digits = 1): string {
   return `${(value * 100).toFixed(digits)}%`;
@@ -72,10 +88,112 @@ function Notice({ kind = "info", children }: { kind?: "info" | "error"; children
   );
 }
 
-/** 一组后续表现：上涨比例、样本量与均值中位。 */
-function OutcomeCard({ label, hint, outcome, accent = false }: { label: string; hint: string; outcome: Outcome; accent?: boolean }) {
+/** 可搜索的标的选器：下拉里带一个搜索框，按名称或代码过滤，仍按分组展示。 */
+function InstrumentPicker({ instruments, value, onChange }: { instruments: Instrument[]; value: string; onChange: (code: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const ref = useRef<HTMLDivElement>(null);
+  const current = instruments.find((item) => item.code === value);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: PointerEvent) => {
+      if (ref.current && !ref.current.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => event.key === "Escape" && setOpen(false);
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const needle = query.trim().toLowerCase();
+  const matched = needle
+    ? instruments.filter((item) => item.name.toLowerCase().includes(needle) || item.code.toLowerCase().includes(needle))
+    : instruments;
+  const groups = groupInstruments(matched);
+
+  const choose = (code: string) => {
+    onChange(code);
+    setOpen(false);
+    setQuery("");
+  };
+
   return (
-    <div className={`rounded-card border p-4 ${accent ? "border-accent/30 bg-accent-soft/40" : "border-line bg-bg-sunk/40"}`}>
+    <div ref={ref} className="relative">
+      <button
+        type="button"
+        aria-haspopup="true"
+        aria-expanded={open}
+        aria-label="选择标的"
+        onClick={() => setOpen((open) => !open)}
+        className="inline-flex h-11 min-w-[11rem] items-center justify-between gap-2 rounded-full border border-line-strong bg-surface py-0 pl-3.5 pr-3 text-[16px] text-ink-2 outline-none transition-colors hover:border-ink-4 focus:border-accent lg:h-8 lg:text-[12.5px]"
+      >
+        <span className="truncate">{current?.name ?? "选择标的"}</span>
+        <IconChevronDown size={14} className="shrink-0 text-ink-4" />
+      </button>
+      {open && (
+        <div className="absolute left-0 top-full z-50 mt-1 w-[19rem] rounded-tile border border-line bg-raised shadow-[var(--shadow-pop)]">
+          <div className="relative border-b border-line-soft p-2.5">
+            <IconSearch size={15} className="pointer-events-none absolute left-5 top-1/2 -translate-y-1/2 text-ink-4" />
+            <input
+              autoFocus
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="搜索名称或代码"
+              autoComplete="off"
+              aria-label="搜索标的"
+              className="h-9 w-full rounded-control bg-well pl-9 pr-8 text-[13px] text-ink outline-none ring-1 ring-inset ring-line-soft transition-colors placeholder:text-ink-4 hover:ring-line-strong focus:bg-surface focus:ring-accent"
+            />
+            {query && (
+              <button
+                type="button"
+                aria-label="清空"
+                onClick={() => setQuery("")}
+                className="absolute right-5 top-1/2 grid size-6 -translate-y-1/2 place-items-center rounded-full text-ink-4 transition-colors hover:bg-bg-sunk hover:text-ink"
+              >
+                <IconClose size={13} />
+              </button>
+            )}
+          </div>
+          <ul className="max-h-[19rem] overflow-y-auto py-1">
+            {groups.map((group) => (
+              <li key={group.key}>
+                <p className="px-3 pb-1 pt-2 text-[11px] font-medium text-ink-4">{group.label}</p>
+                <ul>
+                  {group.items.map((item) => {
+                    const on = item.code === value;
+                    return (
+                      <li key={item.code}>
+                        <button
+                          type="button"
+                          aria-current={on ? "true" : undefined}
+                          onClick={() => choose(item.code)}
+                          className={`flex w-full items-baseline justify-between gap-2 px-3 py-1.5 text-left text-[13px] transition-colors hover:bg-bg-sunk ${on ? "text-accent" : "text-ink-2"}`}
+                        >
+                          <span className="truncate">{item.name}</span>
+                          <span className="num shrink-0 text-[11.5px] text-ink-4">{item.code}</span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </li>
+            ))}
+            {groups.length === 0 && <li className="px-3 py-4 text-center text-[12.5px] text-ink-4">没有匹配的标的</li>}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 一组后续表现：上涨比例、样本量与均值中位。 */
+function OutcomeCard({ label, hint, outcome }: { label: string; hint: string; outcome: Outcome }) {
+  return (
+    <div className="rounded-card border border-accent/30 bg-accent-soft/40 p-4">
       <div className="flex items-baseline justify-between gap-2">
         <h3 className="text-[13px] font-semibold text-ink-2">{label}</h3>
         <span className="text-[11.5px] text-ink-4">{hint}</span>
@@ -85,7 +203,7 @@ function OutcomeCard({ label, hint, outcome, accent = false }: { label: string; 
         <span className="text-[12.5px] text-ink-3">后市上涨</span>
       </div>
       <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-line-soft" aria-hidden="true">
-        <div className={`h-full rounded-full ${accent ? "bg-accent" : "bg-ink-4"}`} style={{ width: `${Math.round(outcome.upProbability * 100)}%` }} />
+        <div className="h-full rounded-full bg-accent" style={{ width: `${Math.round(outcome.upProbability * 100)}%` }} />
       </div>
       <p className="mt-2.5 text-[12px] leading-relaxed text-ink-4">
         {outcome.up} / {outcome.count} 上涨 · 平均 <span className={`num ${tone(outcome.mean)}`}>{signedPct(outcome.mean)}</span> · 中位{" "}
@@ -136,7 +254,7 @@ function Disclaimer() {
         这里只用历史收盘价：拿最近 N 个交易日的走势，在历史上找出最像的若干区间，数一数它们之后 H 个交易日是涨是跌。相似度用皮尔逊相关系数衡量，比的是涨跌节奏，与价位高低和波动幅度无关。
       </p>
       <p className="mt-2">
-        它是历史样本的描述性统计，<strong className="font-semibold text-ink-3">不是对未来涨跌的预测</strong>。样本量偏小、历史区间相互重叠、市场结构变化都会让比例失真，请务必与「全历史基准」对照着看。
+        它是历史样本的描述性统计，<strong className="font-semibold text-ink-3">不是对未来涨跌的预测</strong>。样本量偏小、历史区间相互重叠、市场结构变化都会让比例失真，请务必展开「全历史基准」对照着看。
       </p>
       <p className="mt-2">股市有风险，投资需谨慎。</p>
     </section>
@@ -153,6 +271,9 @@ export default function AnalogsPage() {
   const [data, setData] = useState<AnalogResponse | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
+  /** 图上正在看哪一段："current" 或某个相似区间的序号。 */
+  const [picked, setPicked] = useState("current");
+  const [showBaseline, setShowBaseline] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -189,17 +310,13 @@ export default function AnalogsPage() {
     return () => controller.abort();
   }, [code, days, ahead]);
 
-  const groups = useMemo(() => {
-    const order = [
-      { key: "cn-index", label: "A 股指数", test: (i: Instrument) => i.market === "cn" && i.kind === "index" },
-      { key: "cn-stock", label: "A 股个股", test: (i: Instrument) => i.market === "cn" && i.kind === "stock" },
-      { key: "us-index", label: "美股指数", test: (i: Instrument) => i.market === "us" && i.kind === "index" },
-      { key: "us-stock", label: "美股个股", test: (i: Instrument) => i.market === "us" && i.kind === "stock" },
-    ];
-    return order.map((group) => ({ ...group, items: instruments.filter(group.test) })).filter((group) => group.items.length > 0);
-  }, [instruments]);
+  // 换了标的或口径后回到「当前走势」，不要停在上一只的某个历史区间上。
+  useEffect(() => {
+    setPicked("current");
+  }, [data]);
 
   const result = data?.result ?? null;
+  const chart = data?.chart ?? null;
 
   let body: ReactNode;
   if (listFailed) {
@@ -212,25 +329,25 @@ export default function AnalogsPage() {
     body = <Notice kind="error">计算失败，请稍后重试。</Notice>;
   } else if (!loaded || !data) {
     body = <Notice>正在计算…</Notice>;
-  } else if (!result) {
+  } else if (!result || !chart) {
     body = <Notice>这只标的的历史样本不足以放进一个完整的对比窗口，换个标的或窗口再试。</Notice>;
   } else {
+    const segments = [
+      { key: "current", label: "当前走势", segment: chart.current },
+      ...chart.matches.map((segment, index) => ({ key: String(index), label: `${segment.windowStart.slice(2)}~${segment.windowEnd.slice(2)}`, segment })),
+    ];
+    const active = segments.find((item) => item.key === picked) ?? segments[0]!;
+    const pick = (key: string) => {
+      setPicked(key);
+      document.getElementById("analog-chart")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+
     body = (
       <>
         <section className="mt-4 rounded-card border border-line bg-surface p-4 sm:p-5">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-3">
             <span className="text-[13px] text-ink-3">标的</span>
-            <Select className="min-w-[11rem]" value={code} onChange={(event) => setCode(event.target.value)} aria-label="选择标的">
-              {groups.map((group) => (
-                <optgroup key={group.key} label={group.label}>
-                  {group.items.map((item) => (
-                    <option key={item.code} value={item.code}>
-                      {item.name}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </Select>
+            <InstrumentPicker instruments={instruments} value={code} onChange={setCode} />
           </div>
           <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-3">
             <div className="flex items-center gap-2">
@@ -273,18 +390,63 @@ export default function AnalogsPage() {
           <SourceLine instrument={data.instrument} asOf={result.asOf} />
         </section>
 
-        <section className="mt-4 grid gap-3 sm:grid-cols-2">
-          <OutcomeCard
-            label={`相似区间（${result.matches.length} 段）`}
-            hint="按形态相似度挑出"
-            outcome={result.matched}
-            accent
-          />
-          <OutcomeCard
-            label="全历史基准"
-            hint={`全部 ${result.baseline.count} 个交易日`}
-            outcome={result.baseline}
-          />
+        <section className="mt-4 space-y-3">
+          <OutcomeCard label={`相似区间（${result.matches.length} 段）`} hint="按形态相似度挑出" outcome={result.matched} />
+          <div className="rounded-card border border-line bg-bg-sunk/40">
+            <button
+              type="button"
+              aria-expanded={showBaseline}
+              onClick={() => setShowBaseline((open) => !open)}
+              className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left"
+            >
+              <span className="text-[12.5px] text-ink-3">
+                对照全历史基准 · 后市上涨 <span className="num text-ink-2">{pct(result.baseline.upProbability)}</span>
+                <span className="text-ink-4">（全部 <span className="num">{result.baseline.count}</span> 个交易日）</span>
+              </span>
+              <IconChevronDown size={15} className={`shrink-0 text-ink-4 transition-transform ${showBaseline ? "rotate-180" : ""}`} />
+            </button>
+            {showBaseline && (
+              <p className="border-t border-line-soft px-4 py-3 text-[12px] leading-relaxed text-ink-4">
+                {result.baseline.up} / {result.baseline.count} 上涨 · 平均{" "}
+                <span className={`num ${tone(result.baseline.mean)}`}>{signedPct(result.baseline.mean)}</span> · 中位{" "}
+                <span className={`num ${tone(result.baseline.median)}`}>{signedPct(result.baseline.median)}</span>。这是历史上每一个能看满{" "}
+                {result.horizon} 个交易日的交易日的涨跌比例，用来对照「相似区间」是否明显偏离常态。
+              </p>
+            )}
+          </div>
+        </section>
+
+        <section id="analog-chart" className="mt-4 scroll-mt-4 rounded-card border border-line bg-surface p-3 sm:p-5">
+          <div className="flex items-baseline justify-between gap-2">
+            <h3 className="text-[13px] font-semibold text-ink-2">走势对照</h3>
+            <span className="text-[11.5px] text-ink-4">{chart.candle ? "日 K 线（前复权）" : "收盘价走势"}</span>
+          </div>
+          <div className="mt-2.5 flex gap-2 overflow-x-auto pb-1">
+            {segments.map((item) => {
+              const on = item.key === picked;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  aria-pressed={on}
+                  onClick={() => setPicked(item.key)}
+                  className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 text-[12.5px] transition-colors ${on ? "border-accent/35 bg-accent-soft text-accent" : "border-line-strong bg-surface text-ink-2 hover:border-ink-4 hover:text-ink"}`}
+                >
+                  {item.label}
+                  {item.segment.forward !== null && <span className={`num ${tone(item.segment.forward)}`}>{signedPct(item.segment.forward)}</span>}
+                </button>
+              );
+            })}
+          </div>
+          <div className="mt-2 h-[320px] w-full sm:h-[380px]" role="img" aria-label={`${data.instrument.name} ${active.label} 走势`}>
+            <AnalogChart segment={active.segment} candle={chart.candle} />
+          </div>
+          <p className="mt-2 text-[11.5px] leading-relaxed text-ink-4">
+            {active.key === "current"
+              ? `当前窗口：最近 ${result.window} 个交易日（${result.windowStart} ~ ${result.asOf}）。`
+              : `相似区间 ${active.segment.windowStart} ~ ${active.segment.windowEnd}，相关 ${(active.segment.correlation ?? 0).toFixed(2)}；之后 ${result.horizon} 个交易日${active.segment.forward !== null ? ` ${signedPct(active.segment.forward)}` : ""}。`}
+            深色阴影是「相似窗口」，历史区间的另一段阴影是窗口之后 {result.horizon} 日；前后留了若干交易日当上下文。
+          </p>
         </section>
 
         <p className="mt-4 text-[12.5px] leading-[1.75] text-ink-4">
@@ -296,16 +458,26 @@ export default function AnalogsPage() {
         <section className="mt-6">
           <h3 className="border-b border-line pb-2.5 text-[14px] font-bold text-ink">相似的历史区间</h3>
           <ul className="divide-y divide-line-soft">
-            {result.matches.map((match, index) => (
-              <li key={match.date} className="flex items-center gap-3 py-2.5">
-                <span className="num w-5 shrink-0 text-[12px] text-ink-4">{index + 1}</span>
-                <span className="num min-w-0 flex-1 truncate text-[13px] text-ink-2">
-                  {match.start} ~ {match.date}
-                </span>
-                <span className="num shrink-0 text-[12.5px] text-ink-3">相关 {match.correlation.toFixed(2)}</span>
-                <span className={`num w-16 shrink-0 text-right text-[13px] font-medium ${tone(match.forward)}`}>{signedPct(match.forward)}</span>
-              </li>
-            ))}
+            {result.matches.map((match, index) => {
+              const on = picked === String(index);
+              return (
+                <li key={match.date}>
+                  <button
+                    type="button"
+                    aria-pressed={on}
+                    onClick={() => pick(String(index))}
+                    className={`flex w-full items-center gap-3 py-2.5 text-left transition-colors hover:bg-bg-sunk/50 ${on ? "bg-accent-soft/30" : ""}`}
+                  >
+                    <span className="num w-5 shrink-0 text-[12px] text-ink-4">{index + 1}</span>
+                    <span className="num min-w-0 flex-1 truncate text-[13px] text-ink-2">
+                      {match.start} ~ {match.date}
+                    </span>
+                    <span className="num shrink-0 text-[12.5px] text-ink-3">相关 {match.correlation.toFixed(2)}</span>
+                    <span className={`num w-16 shrink-0 text-right text-[13px] font-medium ${tone(match.forward)}`}>{signedPct(match.forward)}</span>
+                  </button>
+                </li>
+              );
+            })}
           </ul>
         </section>
 
@@ -323,8 +495,8 @@ export default function AnalogsPage() {
           以史为鉴
         </h1>
         <p className="mt-2 max-w-[52em] text-[13.5px] leading-[1.8] text-ink-3">
-          把某只标的最近 3 / 5 / 7 个交易日的走势当模板，在它自己的历史里找出走势最像的若干区间，统计这些区间之后 1 / 3 个交易日的涨跌。
-          纯粹从价格数据出发，与「全历史基准」并列对照；只是历史样本的统计，不是预测。
+          把某只标的最近 3 / 5 / 7 个交易日的走势当模板，在它自己的历史里找出走势最像的若干区间，统计这些区间之后 1 / 3 个交易日的涨跌，并把当前窗口与各历史区间画成对照图。
+          纯粹从价格数据出发，只是历史样本的统计，不是预测。
         </p>
       </header>
       {body}

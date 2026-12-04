@@ -12,6 +12,7 @@
   "dependencies": {
     "@aihot/api": "*",
     "@aihot/backend": "*",
-    "@aihot/contracts": "*"
+    "@aihot/contracts": "*",
+    "echarts": "6.0.0"
   }
 }

@@ -16,14 +16,17 @@ export interface Instrument {
   name: string;
   market: Market;
   kind: Kind;
-  /** 美股个股的腾讯接口代码（usAAPL.OQ）；其余留空，按 code 取。 */
+  /**
+   * 本模块自抓日线的腾讯接口代码（美股个股 usAAPL.OQ、部分 A 股宽基 sh000016）；
+   * 留空表示走站内已有的行情库（编年史与 historyofmarket 数据集，见 backend/series.ts）。
+   */
   tencent?: string;
 }
 
 /** 编年史写入 A 股个股日线时记的来源；据此把「已同步的个股」从库里的指数行中挑出来。 */
 const STOCK_SOURCE = "tushare";
 
-/** A 股宽基指数：编年史按腾讯写法同步进 chronicle_quotes。 */
+/** A 股宽基指数：编年史按腾讯写法同步进 chronicle_quotes；末尾三只库里没有，由本模块自抓。 */
 const CN_INDICES: readonly Instrument[] = [
   { code: "sh000001", name: "上证综指", market: "cn", kind: "index" },
   { code: "sz399001", name: "深证成指", market: "cn", kind: "index" },
@@ -31,13 +34,22 @@ const CN_INDICES: readonly Instrument[] = [
   { code: "sh000905", name: "中证 500", market: "cn", kind: "index" },
   { code: "sz399006", name: "创业板指", market: "cn", kind: "index" },
   { code: "sh000688", name: "科创 50", market: "cn", kind: "index" },
+  { code: "sh000016", name: "上证 50", market: "cn", kind: "index", tencent: "sh000016" },
+  { code: "sh000852", name: "中证 1000", market: "cn", kind: "index", tencent: "sh000852" },
+  { code: "sz399303", name: "国证 2000", market: "cn", kind: "index", tencent: "sz399303" },
 ];
 
-/** 美股宽基指数：读 historyofmarket 数据集，历史比腾讯接口长得多（见 backend/series.ts）。 */
+/** 美股宽基与板块指数：读 historyofmarket 数据集，历史比腾讯接口长得多（见 backend/series.ts）。 */
 const US_INDICES: readonly Instrument[] = [
   { code: "us-sp500", name: "标普 500", market: "us", kind: "index" },
   { code: "us-nasdaq", name: "纳斯达克综合", market: "us", kind: "index" },
   { code: "us-ndx", name: "纳斯达克 100", market: "us", kind: "index" },
+  { code: "us-sox", name: "费城半导体", market: "us", kind: "index" },
+  { code: "us-xlk", name: "美股科技", market: "us", kind: "index" },
+  { code: "us-xlf", name: "美股金融", market: "us", kind: "index" },
+  { code: "us-xlp", name: "美股必需消费", market: "us", kind: "index" },
+  { code: "us-xly", name: "美股可选消费", market: "us", kind: "index" },
+  { code: "us-mag7", name: "美股七巨头", market: "us", kind: "index" },
 ];
 
 /** 知名美股 50 只：腾讯美股接口要交易所后缀（.OQ 纳斯达克、.N 纽交所），逐只验证过。 */
@@ -98,6 +110,9 @@ export const US_STOCKS: readonly Instrument[] = [
   { code: "DIS", name: "迪士尼", market: "us", kind: "stock", tencent: "usDIS.N" },
   { code: "T", name: "AT&T", market: "us", kind: "stock", tencent: "usT.N" },
 ];
+
+/** 本模块自抓日线的标的：美股个股与编年史库里没有的 A 股宽基，日线写在 analogs_quotes（见 backend/quotes.ts）。 */
+export const SELF_FETCHED: readonly Instrument[] = [...CN_INDICES, ...US_INDICES, ...US_STOCKS].filter((item) => item.tencent);
 
 /** 清单缓存十分钟：够跟上编年史每天一次的同步，又不必每次分析请求都读一遍快照。 */
 const CACHE_MS = 10 * 60 * 1000;

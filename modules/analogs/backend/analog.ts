@@ -2,8 +2,16 @@
 // 统计这些区间之后 H 个交易日里收涨的比例，并与全历史同口径的无条件基准并列给出。
 // 纯数学：只用收盘价，不涉及模型、新闻或基本面；相似度用皮尔逊相关系数——看的是走势形状（涨跌节奏），
 // 与绝对价位和幅度无关。结果只是历史样本的描述性统计，不是对未来涨跌的预测。
+// chartSegments 另外把每个区间（含前后文）的日线切片出来，供页面画 K 线。
 
-export interface Bar { date: string; close: number }
+export interface Bar {
+  date: string;
+  close: number;
+  /** 开高低：来源带得上的就带上，用来画 K 线；缺了就只有收盘价。 */
+  open?: number;
+  high?: number;
+  low?: number;
+}
 
 /** 一个历史匹配区间。 */
 export interface Match {
@@ -141,4 +149,80 @@ export function analyze(bars: readonly Bar[], window: number, horizon: number, t
     matched,
     baseline,
   };
+}
+
+/** 画图用的一根日线：有开高低画蜡烛，没有就画线。 */
+export interface ChartBar {
+  date: string;
+  close: number;
+  open?: number;
+  high?: number;
+  low?: number;
+}
+
+/** 一段用于画图的区间：窗口（要对齐的历史段）+ 之后的 H 日 + 前后文。 */
+export interface ChartSegment {
+  /** 选择器上的标签。 */
+  label: string;
+  /** 相似窗口的第一天 / 最后一天。 */
+  windowStart: string;
+  windowEnd: string;
+  /** 窗口之后 H 日的最后一天；当前窗口没有这一截。 */
+  forwardEnd: string | null;
+  /** 窗口之后 H 日的涨跌幅（小数）；当前窗口没有。 */
+  forward: number | null;
+  /** 与当前走势的相关系数；当前窗口没有。 */
+  correlation: number | null;
+  /** 这段区间的日线（含窗口前后的上下文）。 */
+  bars: ChartBar[];
+}
+
+export interface AnalogChart {
+  /** 日线带开高低就画蜡烛，否则画线（美股指数只有收盘价）。 */
+  candle: boolean;
+  /** 当前窗口那一段。 */
+  current: ChartSegment;
+  /** 各相似区间，与 result.matches 同序。 */
+  matches: ChartSegment[];
+}
+
+/**
+ * 把每个区间（当前窗口 + 各相似区间）的日线切片出来给页面画 K 线：窗口前后各留 context 个交易日当上下文，
+ * 历史区间一直画到之后 H 日再往后 context 个交易日，好把「相似的样子 + 后来的走法」放在一张图里。
+ */
+export function chartSegments(bars: readonly Bar[], result: AnalogResult, context: number): AnalogChart {
+  const at = new Map(bars.map((bar, i) => [bar.date, i]));
+  const lastIndex = bars.length - 1;
+  const copy = (bar: Bar): ChartBar => ({ date: bar.date, close: bar.close, open: bar.open, high: bar.high, low: bar.low });
+  const slice = (from: number, to: number): ChartBar[] =>
+    bars.slice(Math.max(0, from), Math.min(lastIndex, to) + 1).map(copy);
+
+  const currentIndex = at.get(result.windowStart);
+  const current: ChartSegment = {
+    label: "当前走势",
+    windowStart: result.windowStart,
+    windowEnd: result.asOf,
+    forwardEnd: null,
+    forward: null,
+    correlation: null,
+    bars: currentIndex === undefined ? [] : slice(currentIndex - context, lastIndex),
+  };
+
+  const matches = result.matches.map((match): ChartSegment => {
+    const start = at.get(match.start) ?? 0;
+    const end = at.get(match.date) ?? start;
+    const forwardIndex = end + result.horizon;
+    return {
+      label: match.date,
+      windowStart: match.start,
+      windowEnd: match.date,
+      forwardEnd: forwardIndex <= lastIndex ? bars[forwardIndex]!.date : null,
+      forward: match.forward,
+      correlation: match.correlation,
+      bars: slice(start - context, Math.min(lastIndex, forwardIndex + context)),
+    };
+  });
+
+  const candle = bars.length > 0 && bars.every((bar) => bar.open !== undefined && bar.high !== undefined && bar.low !== undefined);
+  return { candle, current, matches };
 }

@@ -1,6 +1,6 @@
-// 后台「以史为鉴」页：看本模块自建的美股个股日线覆盖到哪里，并可手动刷新。
+// 后台「以史为鉴」页：看本模块自抓的日线（美股个股、部分 A 股宽基）覆盖到哪里，并可手动刷新。
 // 数据来自 /api/admin/analogs 与 /api/admin/analogs/refresh（server.ts 的 adminHandler 守卫），页面自身不落数据。
-// A 股与美股宽基指数、A 股个股走站内已有的行情库（编年史与 historyofmarket 数据集），这里只看美股个股。
+// 其余的 A 股与美股宽基指数、A 股个股走站内已有的行情库（编年史与 historyofmarket 数据集），这里不看。
 import type { AdminAnalogStock, AdminAnalogs } from "@aihot/contracts/admin";
 import { adminGet } from "@aihot/web/lib/admin.server";
 import { useAdminAction } from "@aihot/web/features/admin/action";
@@ -29,19 +29,19 @@ export default function AdminAnalogs({ loaderData }: { loaderData: AdminAnalogs 
   return (
     <AdminPage
       title="以史为鉴"
-      subtitle="A 股与美股宽基指数、A 股个股走站内已有的行情库；美股个股的历史日线由本模块用腾讯接口单独抓取。美股收盘后自动刷新一次，这里可以看覆盖情况并手动刷新。"
+      subtitle="A 股与美股宽基指数、A 股个股走站内已有的行情库；美股个股与部分 A 股宽基（上证 50、中证 1000、国证 2000）的历史日线由本模块用腾讯接口单独抓取，带开高低收供页面画 K 线。美股收盘后自动刷新一次，这里可以看覆盖情况并手动刷新。"
       actions={
         <Button
           tone="primary"
           busy={pending === "refresh"}
-          onClick={() => run("POST", "/api/admin/analogs/refresh", undefined, { label: "refresh", success: "已刷新美股个股日线" })}
+          onClick={() => run("POST", "/api/admin/analogs/refresh", undefined, { label: "refresh", success: "已刷新自抓日线" })}
         >
           手动刷新
         </Button>
       }
     >
       <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-3">
-        <Stat label="美股个股" value={num(loaderData.stocks.length)} hint="清单里的只数" />
+        <Stat label="自抓标的" value={num(loaderData.stocks.length)} hint="清单里的只数" />
         <Stat
           label="已有日线"
           value={`${covered} / ${loaderData.stocks.length}`}
@@ -50,7 +50,7 @@ export default function AdminAnalogs({ loaderData }: { loaderData: AdminAnalogs 
         <Stat label="最近落库" value={<Time at={loaderData.updatedAt} />} />
       </div>
 
-      <Card title="美股个股日线覆盖" right={<span>共 {loaderData.stocks.length} 只</span>}>
+      <Card title="自抓日线覆盖" right={<span>共 {loaderData.stocks.length} 只</span>}>
         <DataTable rows={loaderData.stocks} columns={columns} rowKey={(stock) => stock.code} empty="清单还是空的。" />
       </Card>
     </AdminPage>

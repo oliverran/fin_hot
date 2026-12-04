@@ -1,6 +1,6 @@
 // 以史为鉴模块的算法、取数与对外接口。
 // 算法只用收盘价：相似度用皮尔逊相关系数挑历史区间，统计其后 H 日收涨的比例，并与全历史基准并列。
-// 取数覆盖腾讯美股响应解析与首次补齐的翻页；接口验证公开读得到、参数不合法回 400、后台未登录回 401。
+// 取数覆盖腾讯日线响应解析（开高低收）与首次补齐的翻页；接口验证公开读得到、参数不合法回 400、后台未登录回 401。
 // 全程不访问任何外部服务：腾讯响应与翻页都用本地假数据，库只用本模块自己的 analogs_quotes。
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
@@ -8,8 +8,8 @@ import { buildApp } from "../../../apps/api/src/app.ts";
 import { closeDb, sql } from "@aihot/backend/db";
 import { installModules } from "@aihot/backend/modules";
 import { analyze, pearson, type Bar } from "../backend/analog.ts";
-import { backfillUsBars, coverage, parseUsBars, type UsBar } from "../backend/us-stocks.ts";
-import { US_STOCKS } from "../universe.ts";
+import { backfillQuoteBars, coverage, parseQuoteBars, type QuoteBar } from "../backend/quotes.ts";
+import { SELF_FETCHED, type Instrument } from "../universe.ts";
 import analogs from "../server.ts";
 
 installModules([analogs]);
@@ -42,7 +42,7 @@ function seeded(seed: number, n: number): Bar[] {
 before(async () => {
   await sql`DELETE FROM analogs_quotes WHERE code = 'AAPL'`;
   const bars = periodic(40);
-  await sql`INSERT INTO analogs_quotes ${sql(bars.map((bar) => ({ code: "AAPL", trade_date: bar.date, close: bar.close, source: "test" })))}`;
+  await sql`INSERT INTO analogs_quotes ${sql(bars.map((bar) => ({ code: "AAPL", trade_date: bar.date, open: bar.close, high: bar.close, low: bar.close, close: bar.close, source: "test" })))}`;
 });
 
 after(async () => {
@@ -99,37 +99,52 @@ test("相似区间互不重叠、样本量与基准口径自洽", () => {
   assert.equal(result.baseline.count, bars.length - result.window - result.horizon);
 });
 
-test("腾讯美股响应解析：取前复权收盘价，坏行整页报错", () => {
-  const ok = parseUsBars(
+test("腾讯日线响应解析：取开高低收，坏行整页报错", () => {
+  const ok = parseQuoteBars(
     { data: { "usAAPL.OQ": { qfqday: [["2024-01-02", "185", "185.5", "186", "184", "1000"]] } } },
     "usAAPL.OQ",
   );
-  assert.deepEqual(ok, [{ date: "2024-01-02", close: 185.5 }]);
+  assert.deepEqual(ok, [{ date: "2024-01-02", open: 185, close: 185.5, high: 186, low: 184 }]);
   // 没有该代码的数据时当作空页，不是错误。
-  assert.deepEqual(parseUsBars({ data: { "usAAPL.OQ": {} } }, "usAAPL.OQ"), []);
+  assert.deepEqual(parseQuoteBars({ data: { "usAAPL.OQ": {} } }, "usAAPL.OQ"), []);
   // 坏行不能悄悄丢掉，否则会被误判成历史末页而停止翻页。
-  assert.throws(() => parseUsBars({ data: { "usAAPL.OQ": { day: [["2024-13-99", "1", "1"]] } } }, "usAAPL.OQ"));
-  // 前复权价非正（送转/拆股后早期价格穿透到零或负）只跳过该行，不阻塞其余数据。
+  assert.throws(() => parseQuoteBars({ data: { "usAAPL.OQ": { day: [["2024-13-99", "1", "1", "1", "1", "0"]] } } }, "usAAPL.OQ"));
+  // 前复权价非正（送转/拆股后早期价格穿透到零或负）只跳过该行；高低越过开收时钳回开盘收盘之外。
   assert.deepEqual(
-    parseUsBars(
-      { data: { "usTSM.N": { qfqday: [["2024-01-02", "1", "0"], ["2024-01-03", "1", "-5"], ["2024-01-04", "1", "100"]] } } },
+    parseQuoteBars(
+      {
+        data: {
+          "usTSM.N": {
+            qfqday: [
+              ["2024-01-02", "1", "0", "1", "1", "0"],
+              ["2024-01-03", "1", "-5", "1", "-5", "0"],
+              ["2024-01-04", "99", "100", "101", "98", "0"],
+              ["2024-01-05", "100", "100", "99", "101", "0"],
+            ],
+          },
+        },
+      },
       "usTSM.N",
     ),
-    [{ date: "2024-01-04", close: 100 }],
+    [
+      { date: "2024-01-04", open: 99, close: 100, high: 101, low: 98 },
+      { date: "2024-01-05", open: 100, close: 100, high: 100, low: 100 },
+    ],
   );
 });
 
 test("首次补齐：先给起始取一页，再带结束日期逐页往回翻", async () => {
   const oldest = isoDay(361);
-  const pages: UsBar[] = Array.from({ length: 640 }, (_, i) => ({ date: isoDay(1000 - i), close: 100 + i }));
-  const older: UsBar[] = Array.from({ length: 10 }, (_, i) => ({ date: isoDay(360 - i), close: 50 + i }));
+  const pages: QuoteBar[] = Array.from({ length: 640 }, (_, i) => ({ date: isoDay(1000 - i), open: 100 + i, close: 100 + i, high: 100 + i, low: 100 + i }));
+  const older: QuoteBar[] = Array.from({ length: 10 }, (_, i) => ({ date: isoDay(360 - i), open: 50 + i, close: 50 + i, high: 50 + i, low: 50 + i }));
   const calls: Array<{ start?: string; end?: string; count: number }> = [];
-  const fetchBars = async (_code: string, opts: { start?: string; end?: string; count: number }) => {
+  const fetchBars = async (_instrument: Instrument, opts: { start?: string; end?: string; count: number }) => {
     calls.push(opts);
     return calls.length === 1 ? pages : older;
   };
+  const instrument: Instrument = { code: "usX", name: "X", market: "us", kind: "stock", tencent: "usX.OQ" };
 
-  const bars = await backfillUsBars("usX", fetchBars);
+  const bars = await backfillQuoteBars(instrument, fetchBars);
   assert.equal(calls.length, 2);
   assert.equal(calls[0]!.start, "2007-01-01");
   assert.ok(calls[0]!.end === undefined);
@@ -142,11 +157,12 @@ test("首次补齐：先给起始取一页，再带结束日期逐页往回翻",
   assert.equal(bars.at(-1)!.date, isoDay(1000));
 });
 
-test("后台覆盖情况：按清单列出每只美股个股的日线", async () => {
+test("后台覆盖情况：按清单列出每只自抓标的的日线", async () => {
   const out = await coverage();
-  assert.equal(out.stocks.length, US_STOCKS.length);
+  assert.equal(out.stocks.length, SELF_FETCHED.length);
   const apple = out.stocks.find((stock) => stock.code === "AAPL");
   assert.equal(apple?.days, 40);
+  assert.equal(apple?.tencent, "usAAPL.OQ");
   assert.ok(out.updatedAt);
 });
 
@@ -158,11 +174,20 @@ test("接口：公开读得到，参数不合法回 400，后台未登录回 401
   const open = await app.inject({ method: "GET", url: "/api/analogs?code=AAPL&n=3&h=1" });
   assert.equal(open.statusCode, 200);
   assert.equal(open.headers["cache-control"], "no-store");
-  const body = open.json() as { instrument: { code: string }; result: { matches: unknown[]; baseline: { count: number } } | null };
+  const body = open.json() as {
+    instrument: { code: string };
+    result: { matches: unknown[]; baseline: { count: number } } | null;
+    chart: { candle: boolean; current: { bars: unknown[] }; matches: unknown[] } | null;
+  };
   assert.equal(body.instrument.code, "AAPL");
   assert.ok(body.result);
   assert.equal(body.result!.baseline.count, 40 - 3 - 1);
   assert.ok(body.result!.matches.length > 0);
+  // 日线带上了开高低收，切片按同一个 H 日口径给足前后文。
+  assert.ok(body.chart);
+  assert.equal(body.chart!.candle, true);
+  assert.equal(body.chart!.matches.length, body.result!.matches.length);
+  assert.ok(body.chart!.current.bars.length > 0);
 
   assert.equal((await app.inject({ method: "GET", url: "/api/analogs?code=ZZZZ&n=3&h=1" })).statusCode, 400);
   assert.equal((await app.inject({ method: "GET", url: "/api/analogs?code=AAPL&n=4&h=1" })).statusCode, 400);
