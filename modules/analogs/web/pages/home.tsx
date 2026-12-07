@@ -1,7 +1,8 @@
-// 以史为鉴页：把某只标的最近 N 个交易日的走势当模板，在它自己的历史里找出同样 N 日走势最像的若干区间，
-// 统计这些区间之后 H 个交易日收涨的比例，并把当前窗口与各历史区间画成对照图。
-// 数据来自 /api/analogs（纯价格计算，不涉及模型与资讯），打开这一页不触发任何模型调用。
-// 结果只是历史样本的描述性统计，不是对未来涨跌的预测；「全历史基准」收在按需展开的对照里，样本量偏小时尤其不可外推。
+// 以史为鉴页：把某只标的最近 N 个交易日的「每日涨跌」当模板，在它自己的历史里找出每一天涨跌方向一致、
+// 且每日涨跌幅都在容差内的区间，统计这些区间之后 H 个交易日收涨的比例，并把当前窗口与各历史区间画成对照图。
+// 另外两个视图用同一套口径：筛选列出当前全部达标标的，回测逐日滚动看这套参数的准确率。
+// 数据来自 /api/analogs*（纯价格计算，不涉及模型与资讯），打开这一页不触发任何模型调用。
+// 结果只是历史样本的描述性统计，不是对未来涨跌的预测；样本量偏小时尤其不可外推。
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AnalogChart, type ChartSegment } from "../chart.tsx";
 import { PhoneBar } from "@aihot/web/components/shell/PhoneBar";
@@ -16,6 +17,14 @@ const WINDOWS = [3, 5, 7] as const;
 const HORIZONS = [1, 3] as const;
 const MARKET = { cn: "A 股", us: "美股" } as const;
 const KIND = { index: "指数", stock: "个股" } as const;
+/** 回测/筛选默认阈值：相似区间后市上涨比例不低于多少。 */
+const DEFAULT_PERCENT = 80;
+/** 每日涨跌幅容差（百分点）：两段走势的每一天允许差这么多；越小越严格。默认 1。 */
+const DEFAULT_TOLERANCE = 1;
+/** 容差上限，与后端一致。 */
+const MAX_TOLERANCE = 20;
+/** 回测结果按日展示时最多渲染多少行（完整结果仍在汇总里）。 */
+const BACKTEST_ROWS = 200;
 
 interface Instrument { code: string; name: string; market: "cn" | "us"; kind: "index" | "stock" }
 
@@ -25,7 +34,7 @@ interface Match {
   date: string;
   /** 区间第一个交易日。 */
   start: string;
-  /** 与当前走势的皮尔逊相关系数（-1..1）。 */
+  /** 与当前走势每日涨跌幅的相似度（皮尔逊相关系数，-1..1）。 */
   correlation: number;
   /** 区间之后 H 个交易日的累计涨跌幅（小数）。 */
   forward: number;
@@ -43,15 +52,50 @@ interface AnalogResult {
   current: number;
   historyStart: string;
   historyDays: number;
+  /** 逐日方向与当前窗口一致的全部历史区间数。 */
+  matchedCount: number;
   matches: Match[];
   matched: Outcome;
   baseline: Outcome;
 }
 
 /** 画图用的日线切片：当前窗口与各相似区间（与 result.matches 同序）。 */
-interface AnalogChartData { candle: boolean; current: ChartSegment; matches: ChartSegment[] }
+interface AnalogChartData { current: ChartSegment; matches: ChartSegment[] }
 
-interface AnalogResponse { instrument: Instrument; result: AnalogResult | null; chart: AnalogChartData | null }
+interface AnalogResponse { instrument: Instrument; tolerance: number; result: AnalogResult | null; chart: AnalogChartData | null }
+
+/** 筛选命中：某只标的按当前口径达标。 */
+interface ScreenHit extends Instrument {
+  asOf: string;
+  windowStart: string;
+  current: number;
+  matchedCount: number;
+  matched: Outcome;
+  baseline: Outcome;
+}
+
+interface ScreenResponse { window: number; horizon: number; percent: number; tolerance: number; count: number; results: ScreenHit[] }
+
+/** 回测结果按日的一行。 */
+interface BacktestDay { date: string; picks: number; hits: number; rate: number; meanForward: number }
+
+interface BacktestResponse {
+  window: number;
+  horizon: number;
+  percent: number;
+  tolerance: number;
+  /** 有足够历史、参与回测的标的数。 */
+  instruments: number;
+  start: string | null;
+  end: string | null;
+  /** 有入选标的的交易日数。 */
+  days: number;
+  picks: number;
+  hits: number;
+  rate: number;
+  meanForward: number;
+  daily: BacktestDay[];
+}
 
 /** 标的按「A 股 → 美股、指数 → 个股」分组，与国际惯例一致。 */
 const GROUPS = [
@@ -213,6 +257,96 @@ function OutcomeCard({ label, hint, outcome }: { label: string; hint: string; ou
   );
 }
 
+/** 一个指标卡：大数字 + 说明。 */
+function Stat({ label, value, tone: color }: { label: string; value: ReactNode; tone?: string }) {
+  return (
+    <div className="rounded-card border border-line bg-surface px-4 py-3">
+      <p className="text-[11.5px] text-ink-4">{label}</p>
+      <p className={`num mt-1 text-[22px] font-bold leading-none ${color ?? "text-ink"}`}>{value}</p>
+    </div>
+  );
+}
+
+/** 每日涨跌幅容差（百分点）：两段走势的每一天允许差这么多，越小越严格。 */
+function ToleranceInput({ value, onChange }: { value: number; onChange: (n: number) => void }) {
+  return (
+    <div className="flex items-center gap-2">
+      <label htmlFor="analog-tolerance" className="text-[13px] text-ink-3">
+        涨跌幅容差
+      </label>
+      <div className="relative">
+        <input
+          id="analog-tolerance"
+          type="number"
+          min={0}
+          max={MAX_TOLERANCE}
+          step={0.5}
+          value={value}
+          onChange={(event) => onChange(Math.max(0, Math.min(MAX_TOLERANCE, Number(event.target.value) || 0)))}
+          className="num h-11 w-[7.5rem] rounded-full border border-line-strong bg-surface py-0 pl-3.5 pr-16 text-[15px] text-ink outline-none transition-colors hover:border-ink-4 focus:border-accent lg:h-8 lg:text-[12.5px]"
+        />
+        <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[12.5px] text-ink-4">个百分点</span>
+      </div>
+    </div>
+  );
+}
+
+/** 窗口 / 往后看 / 上涨比例 / 涨跌幅容差四个参数的公共控制条。 */
+function Params({ days, ahead, percent, tolerance, onDays, onAhead, onPercent, onTolerance }: {
+  days: number;
+  ahead: number;
+  percent: number;
+  tolerance: number;
+  onDays: (n: number) => void;
+  onAhead: (n: number) => void;
+  onPercent: (n: number) => void;
+  onTolerance: (n: number) => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
+      <div className="flex items-center gap-2">
+        <span className="text-[13px] text-ink-3">观察窗口</span>
+        <PillTabs
+          layoutId="analog-window"
+          size="sm"
+          items={WINDOWS.map((n) => ({ key: String(n), label: `${n} 日` }))}
+          active={String(days)}
+          onSelect={(key) => onDays(Number(key))}
+        />
+      </div>
+      <div className="flex items-center gap-2">
+        <span className="text-[13px] text-ink-3">往后看</span>
+        <PillTabs
+          layoutId="analog-horizon"
+          size="sm"
+          items={HORIZONS.map((h) => ({ key: String(h), label: `${h} 日` }))}
+          active={String(ahead)}
+          onSelect={(key) => onAhead(Number(key))}
+        />
+      </div>
+      <div className="flex items-center gap-2">
+        <label htmlFor="analog-percent" className="text-[13px] text-ink-3">
+          上涨比例 ≥
+        </label>
+        <div className="relative">
+          <input
+            id="analog-percent"
+            type="number"
+            min={0}
+            max={100}
+            step={5}
+            value={percent}
+            onChange={(event) => onPercent(Math.max(0, Math.min(100, Math.round(Number(event.target.value) || 0))))}
+            className="num h-11 w-[5.5rem] rounded-full border border-line-strong bg-surface py-0 pl-3.5 pr-7 text-[15px] text-ink outline-none transition-colors hover:border-ink-4 focus:border-accent lg:h-8 lg:text-[12.5px]"
+          />
+          <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[12.5px] text-ink-4">%</span>
+        </div>
+      </div>
+      <ToleranceInput value={tolerance} onChange={onTolerance} />
+    </div>
+  );
+}
+
 /** 行情来源：与编年史口径一致；美股指数那份数据集要求署名 History of Market。 */
 function SourceLine({ instrument, asOf }: { instrument: Instrument; asOf: string }) {
   let source: ReactNode;
@@ -228,7 +362,7 @@ function SourceLine({ instrument, asOf }: { instrument: Instrument; asOf: string
         >
           History of Market
         </a>
-        （historyofmarket.com，数据 CC BY 4.0）
+        （historyofmarket.com，数据 CC BY 4.0，只有收盘价，K 线由收盘价补出）
       </>
     );
   } else if (instrument.market === "us") {
@@ -251,7 +385,8 @@ function Disclaimer() {
     <section className="mt-10 rounded-card border border-line bg-bg-sunk/60 p-4 text-[12px] leading-[1.8] text-ink-4 sm:p-5">
       <h2 className="text-[12.5px] font-semibold text-ink-3">关于这份统计</h2>
       <p className="mt-2">
-        这里只用历史收盘价：拿最近 N 个交易日的走势，在历史上找出最像的若干区间，数一数它们之后 H 个交易日是涨是跌。相似度用皮尔逊相关系数衡量，比的是涨跌节奏，与价位高低和波动幅度无关。
+        这里只用历史收盘价。「走势」= 每日相对前一交易日的涨跌（方向 + 幅度）：只有每一天方向都与当前窗口一致、且每日涨跌幅之差都在容差
+        （默认 ±1 个百分点）以内的区间才算相似，再按每日涨跌幅的接近程度（皮尔逊相关系数）排序挑出最像的若干段。相似与价位高低无关，容差越小越严格。
       </p>
       <p className="mt-2">
         它是历史样本的描述性统计，<strong className="font-semibold text-ink-3">不是对未来涨跌的预测</strong>。样本量偏小、历史区间相互重叠、市场结构变化都会让比例失真，请务必展开「全历史基准」对照着看。
@@ -261,13 +396,14 @@ function Disclaimer() {
   );
 }
 
-export default function AnalogsPage() {
+/** 走势视图：单只标的的相似区间与对照图。 */
+function TrendView({ code, onCode }: { code: string; onCode: (code: string) => void }) {
   const [instruments, setInstruments] = useState<Instrument[]>([]);
   const [listReady, setListReady] = useState(false);
   const [listFailed, setListFailed] = useState(false);
-  const [code, setCode] = useState("");
   const [days, setDays] = useState<number>(WINDOWS[0]);
   const [ahead, setAhead] = useState<number>(HORIZONS[0]);
+  const [tolerance, setTolerance] = useState<number>(DEFAULT_TOLERANCE);
   const [data, setData] = useState<AnalogResponse | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -281,7 +417,7 @@ export default function AnalogsPage() {
       .then((res) => (res.ok ? (res.json() as Promise<{ instruments: Instrument[] }>) : Promise.reject(new Error("api"))))
       .then((body) => {
         setInstruments(body.instruments);
-        setCode((current) => current || body.instruments[0]?.code || "");
+        onCode(code || body.instruments[0]?.code || "");
         setListReady(true);
       })
       .catch(() => {
@@ -291,6 +427,8 @@ export default function AnalogsPage() {
         }
       });
     return () => controller.abort();
+    // 只在挂载时读一次清单；选中的标的由外面保持。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -298,7 +436,7 @@ export default function AnalogsPage() {
     const controller = new AbortController();
     setLoaded(false);
     setFailed(false);
-    fetch(`/api/analogs?code=${encodeURIComponent(code)}&n=${days}&h=${ahead}`, { signal: controller.signal })
+    fetch(`/api/analogs?code=${encodeURIComponent(code)}&n=${days}&h=${ahead}&t=${tolerance}`, { signal: controller.signal })
       .then((res) => (res.ok ? (res.json() as Promise<AnalogResponse>) : Promise.reject(new Error("api"))))
       .then((body) => {
         setData(body);
@@ -308,7 +446,7 @@ export default function AnalogsPage() {
         if (!controller.signal.aborted) setFailed(true);
       });
     return () => controller.abort();
-  }, [code, days, ahead]);
+  }, [code, days, ahead, tolerance]);
 
   // 换了标的或口径后回到「当前走势」，不要停在上一只的某个历史区间上。
   useEffect(() => {
@@ -347,7 +485,7 @@ export default function AnalogsPage() {
         <section className="mt-4 rounded-card border border-line bg-surface p-4 sm:p-5">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-3">
             <span className="text-[13px] text-ink-3">标的</span>
-            <InstrumentPicker instruments={instruments} value={code} onChange={setCode} />
+            <InstrumentPicker instruments={instruments} value={code} onChange={onCode} />
           </div>
           <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-3">
             <div className="flex items-center gap-2">
@@ -370,6 +508,7 @@ export default function AnalogsPage() {
                 onSelect={(key) => setAhead(Number(key))}
               />
             </div>
+            <ToleranceInput value={tolerance} onChange={setTolerance} />
           </div>
         </section>
 
@@ -384,14 +523,18 @@ export default function AnalogsPage() {
           <p className="well mt-2.5 rounded-card px-4 py-3 text-[12.5px] leading-[1.75] text-ink-3">
             当前形态：最近 <span className="num">{result.window}</span> 个交易日（
             <span className="num">{result.windowStart}</span> ~ <span className="num">{result.asOf}</span>）区间{" "}
-            <span className={`num font-medium ${tone(result.current)}`}>{signedPct(result.current)}</span>；历史样本自{" "}
-            <span className="num">{result.historyStart}</span> 起，共 <span className="num">{result.historyDays}</span> 个交易日。
+            <span className={`num font-medium ${tone(result.current)}`}>{signedPct(result.current)}</span>；逐日方向一致、涨跌幅在
+            <span className="num"> ±{data.tolerance}</span> 个百分点内的历史区间共 <span className="num">{result.matchedCount}</span> 段。
           </p>
           <SourceLine instrument={data.instrument} asOf={result.asOf} />
         </section>
 
         <section className="mt-4 space-y-3">
-          <OutcomeCard label={`相似区间（${result.matches.length} 段）`} hint="按形态相似度挑出" outcome={result.matched} />
+          <OutcomeCard label={`相似区间（${result.matchedCount} 段）`} hint="逐日方向一致、涨跌幅在容差内" outcome={result.matched} />
+          <p className="text-[11.5px] leading-relaxed text-ink-4">
+            图上按「每日涨跌幅的相似度」从高到低展示最像的 <span className="num">{result.matches.length}</span> 段，
+            两两至少间隔 <span className="num">{result.window + result.horizon}</span> 个交易日，避免同一段行情重复计数。
+          </p>
           <div className="rounded-card border border-line bg-bg-sunk/40">
             <button
               type="button"
@@ -419,7 +562,7 @@ export default function AnalogsPage() {
         <section id="analog-chart" className="mt-4 scroll-mt-4 rounded-card border border-line bg-surface p-3 sm:p-5">
           <div className="flex items-baseline justify-between gap-2">
             <h3 className="text-[13px] font-semibold text-ink-2">走势对照</h3>
-            <span className="text-[11.5px] text-ink-4">{chart.candle ? "日 K 线（前复权）" : "收盘价走势"}</span>
+            <span className="text-[11.5px] text-ink-4">日 K 线（前复权）</span>
           </div>
           <div className="mt-2.5 flex gap-2 overflow-x-auto pb-1">
             {segments.map((item) => {
@@ -439,7 +582,7 @@ export default function AnalogsPage() {
             })}
           </div>
           <div className="mt-2 h-[320px] w-full sm:h-[380px]" role="img" aria-label={`${data.instrument.name} ${active.label} 走势`}>
-            <AnalogChart segment={active.segment} candle={chart.candle} />
+            <AnalogChart segment={active.segment} />
           </div>
           <p className="mt-2 text-[11.5px] leading-relaxed text-ink-4">
             {active.key === "current"
@@ -448,12 +591,6 @@ export default function AnalogsPage() {
             深色阴影是「相似窗口」，历史区间的另一段阴影是窗口之后 {result.horizon} 日；前后留了若干交易日当上下文。
           </p>
         </section>
-
-        <p className="mt-4 text-[12.5px] leading-[1.75] text-ink-4">
-          相似区间是历史上和当前最近 {result.window} 日走势最像的 {result.matches.length} 段（彼此至少间隔{" "}
-          {result.window + result.horizon} 个交易日，避免同一段行情被重复计数）；基准是历史上每一个能看满 {result.horizon} 日的交易日。
-          两者都只是「之后 {result.horizon} 日上涨」的比例。
-        </p>
 
         <section className="mt-6">
           <h3 className="border-b border-line pb-2.5 text-[14px] font-bold text-ink">相似的历史区间</h3>
@@ -480,11 +617,201 @@ export default function AnalogsPage() {
             })}
           </ul>
         </section>
-
-        <Disclaimer />
       </>
     );
   }
+
+  return <div className="mt-4">{body}</div>;
+}
+
+/** 筛选视图：列出当前口径下全部达标标的。 */
+function ScreenView({ onPick }: { onPick: (code: string) => void }) {
+  const [days, setDays] = useState<number>(WINDOWS[0]);
+  const [ahead, setAhead] = useState<number>(HORIZONS[0]);
+  const [percent, setPercent] = useState<number>(DEFAULT_PERCENT);
+  const [tolerance, setTolerance] = useState<number>(DEFAULT_TOLERANCE);
+  const [result, setResult] = useState<ScreenResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  const run = () => {
+    setLoading(true);
+    setFailed(false);
+    fetch(`/api/analogs/screen?n=${days}&h=${ahead}&p=${percent}&t=${tolerance}`)
+      .then((res) => (res.ok ? (res.json() as Promise<ScreenResponse>) : Promise.reject(new Error("api"))))
+      .then((body) => {
+        setResult(body);
+        setLoading(false);
+      })
+      .catch(() => {
+        setFailed(true);
+        setLoading(false);
+      });
+  };
+
+  return (
+    <div className="mt-4">
+      <section className="rounded-card border border-line bg-surface p-4 sm:p-5">
+        <Params days={days} ahead={ahead} percent={percent} tolerance={tolerance} onDays={setDays} onAhead={setAhead} onPercent={setPercent} onTolerance={setTolerance} />
+        <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
+          <button
+            type="button"
+            disabled={loading}
+            onClick={run}
+            className="inline-flex h-11 items-center rounded-full bg-accent px-5 text-[14px] font-medium text-white outline-none transition-opacity hover:opacity-90 disabled:opacity-50 lg:h-8 lg:text-[12.5px]"
+          >
+            {loading ? "筛选中…" : "开始筛选"}
+          </button>
+          <span className="text-[11.5px] text-ink-4">按当前窗口与往后参数，在全部标的里找出相似区间后市上涨比例 ≥ 阈值的标的。</span>
+        </div>
+      </section>
+
+      {failed ? (
+        <Notice kind="error">筛选失败，请稍后重试。</Notice>
+      ) : result ? (
+        <>
+          <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <Stat label="达标标的" value={`${result.count} 只`} />
+            <Stat label="口径" value={`${result.window} 日 → ${result.horizon} 日`} />
+            <Stat label="上涨比例" value={`≥ ${result.percent}%`} />
+            <Stat label="涨跌幅容差" value={`±${result.tolerance} 点`} />
+          </div>
+          {result.results.length === 0 ? (
+            <Notice>当前阈值下没有标的达标，调低比例或换一组窗口参数再试。</Notice>
+          ) : (
+            <section className="mt-4 rounded-card border border-line bg-surface">
+              <ul className="divide-y divide-line-soft">
+                {result.results.map((hit) => (
+                  <li key={hit.code}>
+                    <button
+                      type="button"
+                      onClick={() => onPick(hit.code)}
+                      className="flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-bg-sunk/50"
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[13.5px] font-medium text-ink">{hit.name}</span>
+                        <span className="num text-[11.5px] text-ink-4">
+                          {hit.code} · {MARKET[hit.market]} {KIND[hit.kind]} · 样本 <span className="num">{hit.matchedCount}</span> 段
+                        </span>
+                      </span>
+                      <span className={`num shrink-0 text-[12.5px] ${tone(hit.current)}`}>近期 {signedPct(hit.current)}</span>
+                      <span className="num w-16 shrink-0 text-right text-[15px] font-bold text-ink">{pct(hit.matched.upProbability)}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+/** 回测视图：以筛选参数为锚点，逐日滚动看这套参数的历史准确率。 */
+function BacktestView() {
+  const [days, setDays] = useState<number>(WINDOWS[0]);
+  const [ahead, setAhead] = useState<number>(HORIZONS[0]);
+  const [percent, setPercent] = useState<number>(DEFAULT_PERCENT);
+  const [tolerance, setTolerance] = useState<number>(DEFAULT_TOLERANCE);
+  const [result, setResult] = useState<BacktestResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  const run = () => {
+    setLoading(true);
+    setFailed(false);
+    fetch(`/api/analogs/backtest?n=${days}&h=${ahead}&p=${percent}&t=${tolerance}`)
+      .then((res) => (res.ok ? (res.json() as Promise<BacktestResponse>) : Promise.reject(new Error("api"))))
+      .then((body) => {
+        setResult(body);
+        setLoading(false);
+      })
+      .catch(() => {
+        setFailed(true);
+        setLoading(false);
+      });
+  };
+
+  const rows = result ? [...result.daily].slice(-BACKTEST_ROWS).reverse() : [];
+
+  return (
+    <div className="mt-4">
+      <section className="rounded-card border border-line bg-surface p-4 sm:p-5">
+        <Params days={days} ahead={ahead} percent={percent} tolerance={tolerance} onDays={setDays} onAhead={setAhead} onPercent={setPercent} onTolerance={setTolerance} />
+        <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
+          <button
+            type="button"
+            disabled={loading}
+            onClick={run}
+            className="inline-flex h-11 items-center rounded-full bg-accent px-5 text-[14px] font-medium text-white outline-none transition-opacity hover:opacity-90 disabled:opacity-50 lg:h-8 lg:text-[12.5px]"
+          >
+            {loading ? "回测中…" : "开始回测"}
+          </button>
+          <span className="text-[11.5px] text-ink-4">逐日只用到当天为止的历史筛标的，再看它们之后 {ahead} 个交易日是否收涨；不含未来信息。</span>
+        </div>
+      </section>
+
+      {failed ? (
+        <Notice kind="error">回测失败，请稍后重试。</Notice>
+      ) : result ? (
+        result.picks === 0 ? (
+          <Notice>这套参数在历史里没有筛出过标的，调低比例或换一组窗口参数再试。</Notice>
+        ) : (
+          <>
+            <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <Stat label="总体准确率" value={pct(result.rate)} tone={result.rate >= 0.5 ? "text-hot" : "text-ok"} />
+              <Stat label="入选次数" value={`${result.hits} / ${result.picks}`} />
+              <Stat label="有信号的交易日" value={`${result.days} 天`} />
+              <Stat label="平均后续涨跌" value={signedPct(result.meanForward)} tone={tone(result.meanForward)} />
+            </div>
+            <p className="mt-3 text-[12px] leading-[1.75] text-ink-4">
+              口径：观察 <span className="num">{result.window}</span> 日、往后看 <span className="num">{result.horizon}</span> 日、上涨比例 ≥{" "}
+              <span className="num">{result.percent}%</span>、涨跌幅容差 ±<span className="num">{result.tolerance}</span> 个百分点；覆盖{" "}
+              <span className="num">{result.instruments}</span> 只标的
+              {result.start && result.end ? <>，区间 <span className="num">{result.start}</span> ~ <span className="num">{result.end}</span></> : null}。
+              准确率 = 入选后收涨的次数 ÷ 全部入选次数；同一天多只标的各计一次。
+            </p>
+            <section className="mt-4 rounded-card border border-line bg-surface">
+              <div className="flex items-baseline justify-between border-b border-line-soft px-4 py-3">
+                <h3 className="text-[13px] font-semibold text-ink-2">逐日明细</h3>
+                <span className="text-[11.5px] text-ink-4">共 {result.days} 个交易日，显示最近 {rows.length} 个</span>
+              </div>
+              <div className="max-h-[26rem] overflow-y-auto">
+                <table className="w-full text-right">
+                  <thead className="sticky top-0 bg-surface">
+                    <tr className="text-[11.5px] text-ink-4">
+                      <th className="px-4 py-2 text-left font-normal">交易日</th>
+                      <th className="px-3 py-2 font-normal">入选</th>
+                      <th className="px-3 py-2 font-normal">上涨</th>
+                      <th className="px-3 py-2 font-normal">准确率</th>
+                      <th className="px-4 py-2 font-normal">平均后续涨跌</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line-soft">
+                    {rows.map((row) => (
+                      <tr key={row.date} className="text-[12.5px]">
+                        <td className="num px-4 py-1.5 text-left text-ink-2">{row.date}</td>
+                        <td className="num px-3 py-1.5 text-ink-3">{row.picks}</td>
+                        <td className="num px-3 py-1.5 text-ink-3">{row.hits}</td>
+                        <td className={`num px-3 py-1.5 font-medium ${row.rate >= 0.5 ? "text-hot" : "text-ok"}`}>{pct(row.rate)}</td>
+                        <td className={`num px-4 py-1.5 ${tone(row.meanForward)}`}>{signedPct(row.meanForward)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </>
+        )
+      ) : null}
+    </div>
+  );
+}
+
+export default function AnalogsPage() {
+  const [mode, setMode] = useState<"trend" | "screen" | "backtest">("trend");
+  const [code, setCode] = useState("");
 
   return (
     <div className="mx-auto max-w-[var(--page-max-reading)] pb-14">
@@ -495,11 +822,40 @@ export default function AnalogsPage() {
           以史为鉴
         </h1>
         <p className="mt-2 max-w-[52em] text-[13.5px] leading-[1.8] text-ink-3">
-          把某只标的最近 3 / 5 / 7 个交易日的走势当模板，在它自己的历史里找出走势最像的若干区间，统计这些区间之后 1 / 3 个交易日的涨跌，并把当前窗口与各历史区间画成对照图。
-          纯粹从价格数据出发，只是历史样本的统计，不是预测。
+          把某只标的最近 3 / 5 / 7 个交易日的每日涨跌当模板，在它自己的历史里找出每一天涨跌方向一致、涨跌幅也接近（在容差内）的若干区间，
+          统计这些区间之后 1 / 3 个交易日的涨跌。同一套口径还能筛选全部达标标的、并按日回测这套参数的历史准确率。纯粹从价格数据出发，
+          只是历史样本的统计，不是预测。
         </p>
       </header>
-      {body}
+
+      <div className="mt-4">
+        <PillTabs
+          layoutId="analog-mode"
+          size="sm"
+          items={[
+            { key: "trend", label: "走势" },
+            { key: "screen", label: "筛选" },
+            { key: "backtest", label: "回测" },
+          ]}
+          active={mode}
+          onSelect={(key) => setMode(key as "trend" | "screen" | "backtest")}
+        />
+      </div>
+
+      {mode === "trend" ? (
+        <TrendView code={code} onCode={setCode} />
+      ) : mode === "screen" ? (
+        <ScreenView
+          onPick={(next) => {
+            setCode(next);
+            setMode("trend");
+          }}
+        />
+      ) : (
+        <BacktestView />
+      )}
+
+      <Disclaimer />
     </div>
   );
 }

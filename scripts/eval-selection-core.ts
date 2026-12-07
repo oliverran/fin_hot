@@ -2,7 +2,28 @@
 // selected is the site's own rule (editorial/analyze.ts), never a copy of it.
 import { z } from "zod";
 import { scoresSelect, type AnalysisRun } from "@aihot/backend/editorial/analyze";
+import { failureKind, ProviderRejectedError } from "@aihot/backend/providers/receipts";
 import { binaryMetrics, nonEmpty, nullableString, parseCasesJsonl, round, SamplingContext } from "./eval-tools.ts";
+
+/** A provider refusing the input under its own content policy, not judging the model's answer. */
+const PROVIDER_MODERATION = /content[_ ]?(?:filter|policy)|inappropriate content|new_sensitive|input[^\n]{0,24}sensitiv|不安全|敏感内容/i;
+
+/**
+ * Whether a failure says nothing about the model's judgement: nothing was sent (the model is off or
+ * unconfigured, our own budget window is full, a provider stop holds it, a duplicate is in flight), the
+ * account cannot reach the model (no key, no credit), or the provider blocked the input under its own
+ * content policy. The eval leaves such a case out of both denominators instead of charging it as a wrong
+ * answer (see selectionMetrics). A rate limit, a server error, a timeout and an unusable answer stay
+ * failures — the model had its chance and did not answer.
+ */
+export function unavailableFailure(error: unknown): boolean {
+  const kind = failureKind(error);
+  if (kind === "off" || kind === "budget" || kind === "busy") return true;
+  if (!(error instanceof ProviderRejectedError)) return false;
+  if (error.accessRefused) return true;
+  // Kept out of providerAccessRefused: one blocked input must not stop the provider for the whole site.
+  return PROVIDER_MODERATION.test(error.message);
+}
 
 /** "either": both decisions are acceptable; such cases stay out of the decisive metrics. */
 export const GOLD_DECISIONS = ["select", "reject", "either"] as const;
@@ -36,6 +57,9 @@ export const parseSelectionGoldJsonl = (text: string): SelectionGoldRow[] => par
 export interface SelectionMetricCase {
   gold: SelectionGoldDecision;
   decision: SelectionDecision | null;
+  /** The case produced no decision for infrastructure reasons (unavailableFailure), not the model's; it
+   * leaves both denominators and stays out of the failure count. */
+  unavailable?: boolean;
 }
 
 /**
@@ -43,16 +67,20 @@ export interface SelectionMetricCase {
  * - valid-output metrics describe decisions the pipeline actually returned;
  * - coverage / completeAccuracy charge failures against every decisive gold case.
  * Gold "either" cases are excluded from both denominators, but their failures remain observable.
+ * Cases an infrastructure failure kept from any decision (`unavailable`) are counted apart and excluded
+ * from both, so an account that cannot pay never reads as a model that cannot answer.
  */
 export function selectionMetrics(cases: SelectionMetricCase[]) {
-  const decisive = cases.filter((row) => row.gold !== "either");
-  const eitherErrors = cases.filter((row) => row.gold === "either" && row.decision === null).length;
+  const considered = cases.filter((row) => !row.unavailable);
+  const decisive = considered.filter((row) => row.gold !== "either");
+  const eitherErrors = considered.filter((row) => row.gold === "either" && row.decision === null).length;
   const m = binaryMetrics(decisive.flatMap((row) => (row.decision === null ? [] : [{ gold: row.gold === "select", predicted: row.decision === "select" }])), decisive.length);
   return {
     n: cases.length,
     decisiveGold: decisive.length,
     decisive: m.answered,
-    either: cases.length - decisive.length,
+    either: considered.length - decisive.length,
+    unavailable: cases.length - considered.length,
     errors: m.errors + eitherErrors,
     decisiveErrors: m.errors,
     eitherErrors,
@@ -76,6 +104,8 @@ export function selectionMetrics(cases: SelectionMetricCase[]) {
 export interface SelectionThresholdCase {
   gold: SelectionGoldDecision;
   available: boolean;
+  /** Failed for infrastructure reasons rather than the model's answer (see SelectionMetricCase). */
+  unavailable?: boolean;
   passed: boolean;
   scores: AnalysisRun["scores"];
 }
@@ -85,6 +115,7 @@ export function selectionThresholdMetrics(cases: SelectionThresholdCase[], thres
   const metrics = selectionMetrics(cases.map((row) => ({
     gold: row.gold,
     decision: row.available ? (row.passed && scoresSelect(row.scores, threshold) ? "select" : "reject") : null,
+    unavailable: row.unavailable,
   })));
   return {
     t: threshold,

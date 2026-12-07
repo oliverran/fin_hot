@@ -37,6 +37,55 @@ export async function loadSeries(instrument: Instrument): Promise<Bar[]> {
   return await cnBars(instrument.code);
 }
 
+/**
+ * 批量取一组标的的收盘序列（只要日期与收盘价），按代码归并。筛选与回测要一次算完整个清单，
+ * 逐个查库太慢，这里按来源分两批查、数据集单独读文件。归并顺序与代码相等，缺失的标的不会出现在结果里。
+ */
+export async function loadCloses(list: readonly Instrument[]): Promise<Map<string, Bar[]>> {
+  const chronicle: string[] = [];
+  const self: string[] = [];
+  const dataset: Instrument[] = [];
+  for (const item of list) {
+    if (item.tencent) self.push(item.code);
+    else if (item.market === "us" && item.kind === "index") dataset.push(item);
+    else chronicle.push(item.code);
+  }
+  const [cn, fetched] = await Promise.all([chronicleCloses(chronicle), quoteCloses(self)]);
+  const out = new Map<string, Bar[]>([...cn, ...fetched]);
+  await Promise.all(dataset.map(async (item) => out.set(item.code, await usIndexBars(item.code))));
+  return out;
+}
+
+/** 一批编年史库标的的收盘序列。 */
+async function chronicleCloses(codes: readonly string[]): Promise<Map<string, Bar[]>> {
+  if (codes.length === 0) return new Map();
+  const rows = await sql<Array<{ code: string; date: string; close: number }>>`
+    SELECT code, to_char(trade_date, 'YYYY-MM-DD') AS date, close::float8 AS close
+    FROM chronicle_quotes WHERE code = ANY(${codes}) ORDER BY code, trade_date`;
+  return groupCloses(rows);
+}
+
+/** 一批自抓标的（analogs_quotes）的收盘序列。 */
+async function quoteCloses(codes: readonly string[]): Promise<Map<string, Bar[]>> {
+  if (codes.length === 0) return new Map();
+  const rows = await sql<Array<{ code: string; date: string; close: number }>>`
+    SELECT code, to_char(trade_date, 'YYYY-MM-DD') AS date, close::float8 AS close
+    FROM analogs_quotes WHERE code = ANY(${codes}) ORDER BY code, trade_date`;
+  return groupCloses(rows);
+}
+
+/** 把「代码 + 日期 + 收盘」的行按代码归并成升序序列。 */
+function groupCloses(rows: ReadonlyArray<{ code: string; date: string; close: number }>): Map<string, Bar[]> {
+  const out = new Map<string, Bar[]>();
+  for (const row of rows) {
+    const bar: Bar = { date: row.date, close: row.close };
+    const bars = out.get(row.code);
+    if (bars) bars.push(bar);
+    else out.set(row.code, [bar]);
+  }
+  return out;
+}
+
 /** A 股指数与个股：编年史已同步进 chronicle_quotes，带开高低收。 */
 async function cnBars(code: string): Promise<Bar[]> {
   return await sql<Bar[]>`

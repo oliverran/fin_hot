@@ -1,5 +1,6 @@
 // 以史为鉴模块的算法、取数与对外接口。
-// 算法只用收盘价：相似度用皮尔逊相关系数挑历史区间，统计其后 H 日收涨的比例，并与全历史基准并列。
+// 算法只用收盘价：相似区间要求逐日涨跌方向都与当前窗口一致、且每日涨跌幅之差不超过容差，再用每日涨跌幅的
+// 皮尔逊相关排序挑展示段，统计其后 H 日收涨的比例，并与全历史基准并列；筛选与回测复用同一套口径。
 // 取数覆盖腾讯日线响应解析（开高低收）与首次补齐的翻页；接口验证公开读得到、参数不合法回 400、后台未登录回 401。
 // 全程不访问任何外部服务：腾讯响应与翻页都用本地假数据，库只用本模块自己的 analogs_quotes。
 import assert from "node:assert/strict";
@@ -7,13 +8,16 @@ import { after, before, test } from "node:test";
 import { buildApp } from "../../../apps/api/src/app.ts";
 import { closeDb, sql } from "@aihot/backend/db";
 import { installModules } from "@aihot/backend/modules";
-import { analyze, pearson, type Bar } from "../backend/analog.ts";
+import { analyze, backtest, pearson, screen, type Bar } from "../backend/analog.ts";
 import { backfillQuoteBars, coverage, parseQuoteBars, type QuoteBar } from "../backend/quotes.ts";
 import { SELF_FETCHED, type Instrument } from "../universe.ts";
 import analogs from "../server.ts";
 
 installModules([analogs]);
 const app = await buildApp();
+
+/** 默认每日涨跌幅容差：1 个百分点。 */
+const TOL = 0.01;
 
 /** 第 index 天（自 2020-01-01 起），只用来当日期标签。 */
 function isoDay(index: number): string {
@@ -59,8 +63,8 @@ test("皮尔逊相关系数：同步为 1、反向为 -1、无波动为 null", (
 });
 
 test("历史太短或毫无波动时不给结论", () => {
-  assert.equal(analyze(periodic(5), 3, 1, 5), null);
-  assert.equal(analyze(periodic(30).map((bar) => ({ ...bar, close: 100 })), 3, 1, 5), null);
+  assert.equal(analyze(periodic(5), 3, 1, 5, TOL), null);
+  assert.equal(analyze(periodic(30).map((bar) => ({ ...bar, close: 100 })), 3, 1, 5, TOL), null);
 });
 
 test("找得到照抄进来的那段历史：相关系数为 1，排在最前", () => {
@@ -69,22 +73,22 @@ test("找得到照抄进来的那段历史：相关系数为 1，排在最前", 
   const template = bars.slice(56, 60).map((bar) => bar.close);
   template.forEach((close, k) => { bars[10 + k] = { ...bars[10 + k]!, close }; });
 
-  const result = analyze(bars, 3, 1, 5);
+  const result = analyze(bars, 3, 1, 5, TOL);
   assert.ok(result);
   assert.equal(result.matches[0]!.start, bars[10]!.date);
   assert.equal(result.matches[0]!.date, bars[13]!.date);
   assert.ok(result.matches[0]!.correlation > 0.999999);
 });
 
-test("相似区间互不重叠、样本量与基准口径自洽", () => {
+test("相似区间互不重叠；匹配样本统计全部方向一致的窗口、展示段只取前若干", () => {
   const bars = periodic(30);
-  const result = analyze(bars, 3, 1, 5);
+  const result = analyze(bars, 3, 1, 5, TOL);
   assert.ok(result);
   assert.ok(result.matches.length > 0 && result.matches.length <= 5);
   assert.equal(result.asOf, bars.at(-1)!.date);
   assert.equal(result.windowStart, bars[bars.length - 4]!.date);
 
-  // 挑出的区间两两至少隔开 window + horizon 个交易日。
+  // 挑出的展示段两两至少隔开 window + horizon 个交易日。
   const at = new Map(bars.map((bar, i) => [bar.date, i]));
   const picks = result.matches.map((match) => at.get(match.date)!);
   for (let i = 0; i < picks.length; i++) {
@@ -93,10 +97,50 @@ test("相似区间互不重叠、样本量与基准口径自洽", () => {
     }
   }
 
-  // 匹配样本：条数与上涨数对得上；基准样本：每个能看满 H 日的交易日都算一个。
-  assert.equal(result.matched.count, result.matches.length);
-  assert.equal(result.matched.up, result.matches.filter((match) => match.forward > 0).length);
+  // matched 统计全部方向一致的窗口，样本量不少于展示段；基准：每个能看满 H 日的交易日都算一个。
+  assert.equal(result.matched.count, result.matchedCount);
+  assert.ok(result.matchedCount >= result.matches.length);
   assert.equal(result.baseline.count, bars.length - result.window - result.horizon);
+});
+
+test("涨跌幅容差：方向一致但幅度差超过容差的不算相似，放宽后才纳入", () => {
+  // 逐日收益率：历史窗口与模板方向相同，但第一天差了 2 个百分点。
+  const rates = [0.03, 0.02, -0.01, 0, 0.01, 0.01, 0.02, -0.01];
+  const bars: Bar[] = [{ date: isoDay(0), close: 100 }];
+  let close = 100;
+  rates.forEach((rate, i) => {
+    close *= 1 + rate;
+    bars.push({ date: isoDay(i + 1), close });
+  });
+  // 容差 1 个百分点：唯一同方向的窗口差了 2 个百分点，被排除，没有结论。
+  assert.equal(analyze(bars, 3, 1, 5, 0.01), null);
+  // 放宽到 3 个百分点（盖过那 2 个百分点的差）：该窗口纳入，样本量为 1。
+  const loose = analyze(bars, 3, 1, 5, 0.03);
+  assert.ok(loose);
+  assert.equal(loose.matchedCount, 1);
+});
+
+test("筛选：达到阈值才命中，正好等于阈值也算命中", () => {
+  const bars = periodic(30);
+  const stats = analyze(bars, 3, 1, 5, TOL);
+  assert.ok(stats);
+  const hit = screen(bars, 3, 1, stats.matched.upProbability, TOL);
+  assert.ok(hit);
+  assert.equal(hit.matched.upProbability, stats.matched.upProbability);
+  assert.equal(screen(bars, 3, 1, stats.matched.upProbability + 0.01, TOL), null);
+  // 历史不足的序列不参与筛选。
+  assert.equal(screen(periodic(5), 3, 1, 0, TOL), null);
+});
+
+test("回测：单边上涨的序列里每天入选且全部命中；阈值过高则没有信号", () => {
+  const bars = Array.from({ length: 30 }, (_, i) => ({ date: isoDay(i), close: 100 + i }));
+  const points = backtest(bars, 3, 1, 0.8, TOL);
+  // 从「已实现至少 2 个样本」那天（第 2*3+1+1=8 天）起，到还看得满 H 日的那天（第 28 天），每天一个信号。
+  assert.equal(points.length, 21);
+  assert.ok(points.every((point) => point.picks === 1 && point.hits === 1));
+  assert.equal(points[0]!.date, isoDay(8));
+  // 比例要求 100% 以上时没有任何一天达标。
+  assert.equal(backtest(bars, 3, 1, 1.01, TOL).length, 0);
 });
 
 test("腾讯日线响应解析：取开高低收，坏行整页报错", () => {
@@ -176,22 +220,28 @@ test("接口：公开读得到，参数不合法回 400，后台未登录回 401
   assert.equal(open.headers["cache-control"], "no-store");
   const body = open.json() as {
     instrument: { code: string };
-    result: { matches: unknown[]; baseline: { count: number } } | null;
-    chart: { candle: boolean; current: { bars: unknown[] }; matches: unknown[] } | null;
+    result: { matches: unknown[]; matchedCount: number; matched: { count: number }; baseline: { count: number } } | null;
+    chart: { current: { bars: unknown[] }; matches: unknown[] } | null;
   };
   assert.equal(body.instrument.code, "AAPL");
   assert.ok(body.result);
   assert.equal(body.result!.baseline.count, 40 - 3 - 1);
+  // matched 统计全部方向一致的窗口，样本量不少于展示段。
+  assert.equal(body.result!.matched.count, body.result!.matchedCount);
   assert.ok(body.result!.matches.length > 0);
-  // 日线带上了开高低收，切片按同一个 H 日口径给足前后文。
+  // 日线切片与相似区间一一对应，当前窗口也带足日线画蜡烛图。
   assert.ok(body.chart);
-  assert.equal(body.chart!.candle, true);
   assert.equal(body.chart!.matches.length, body.result!.matches.length);
   assert.ok(body.chart!.current.bars.length > 0);
 
   assert.equal((await app.inject({ method: "GET", url: "/api/analogs?code=ZZZZ&n=3&h=1" })).statusCode, 400);
   assert.equal((await app.inject({ method: "GET", url: "/api/analogs?code=AAPL&n=4&h=1" })).statusCode, 400);
   assert.equal((await app.inject({ method: "GET", url: "/api/analogs?code=AAPL&n=3&h=2" })).statusCode, 400);
+
+  // 筛选与回测：参数不合法（比例越界、窗口不支持）回 400。
+  assert.equal((await app.inject({ method: "GET", url: "/api/analogs/screen?n=3&h=1&p=120" })).statusCode, 400);
+  assert.equal((await app.inject({ method: "GET", url: "/api/analogs/screen?n=4&h=1&p=80" })).statusCode, 400);
+  assert.equal((await app.inject({ method: "GET", url: "/api/analogs/backtest?n=3&h=2&p=80" })).statusCode, 400);
 
   assert.equal((await app.inject({ method: "GET", url: "/api/admin/analogs" })).statusCode, 401);
   assert.equal((await app.inject({ method: "POST", url: "/api/admin/analogs/refresh" })).statusCode, 401);

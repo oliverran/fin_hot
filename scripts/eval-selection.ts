@@ -26,7 +26,7 @@ import {
 } from "@aihot/backend/editorial/analyze";
 import { importSelectBenchRun } from "@aihot/backend/admin/selectbench";
 import { evalModels, pmap, positiveInt, safeReportNamePart, sampleCases, usageFor } from "./eval-tools.ts";
-import { parseSelectionGoldJsonl, selectionMetrics, selectionThresholdMetrics, type SelectionDecision, type SelectionGoldRow } from "./eval-selection-core.ts";
+import { parseSelectionGoldJsonl, selectionMetrics, selectionThresholdMetrics, unavailableFailure, type SelectionDecision, type SelectionGoldRow } from "./eval-selection-core.ts";
 
 // Without options: the site's gold set (site.ts DEPLOYMENT.selectionGold), else the whole of .data/gold.jsonl
 // (up to 200 cases), swept over a wide range of thresholds.
@@ -76,6 +76,7 @@ function toInput(r: SelectionGoldRow): AnalyzeInputArticle {
  * A case as the site's rules leave it: `relevance` is what the prefilter (or missing material) decided,
  * `scores` the two scores held against the case's tier threshold. The eval writes no reader-facing copy;
  * an item past the prefilter is taken as written up, as the site writes one for every such item.
+ * `unavailable` marks a failure the infrastructure caused, not the model (`unavailableFailure`).
  */
 interface Outcome {
   r: SelectionGoldRow;
@@ -83,6 +84,7 @@ interface Outcome {
   scores: AnalysisRun["scores"];
   receiptIds: number[];
   error: string | null;
+  unavailable: boolean;
 }
 
 /** The site's decision for the case, at its tier threshold or at `threshold`; null when the case failed. */
@@ -96,12 +98,12 @@ for (const model of models) {
   const started = performance.now();
   // Two gold cases can have different source metadata / thresholds while rendering the same score prompt.
   // Share only that score result (including a failure); prefilter and threshold semantics remain per case.
-  const scoreRequests = new Map<string, Promise<{ scores: AnalysisRun["scores"]; receiptIds: number[]; error: string | null }>>();
+  const scoreRequests = new Map<string, Promise<{ scores: AnalysisRun["scores"]; receiptIds: number[]; error: string | null; unavailable: boolean }>>();
   const results = await pmap(sample, concurrency, async (r): Promise<Outcome> => {
     const input = toInput(r);
     const receiptIds: number[] = [];
-    const outcome = (relevance: Outcome["relevance"], scores: AnalysisRun["scores"] = null, error: string | null = null): Outcome =>
-      ({ r, relevance, scores, receiptIds, error });
+    const outcome = (relevance: Outcome["relevance"], scores: AnalysisRun["scores"] = null, error: string | null = null, unavailable = false): Outcome =>
+      ({ r, relevance, scores, receiptIds, error, unavailable });
     // Only a title: the site waits for material, without a model call.
     if (awaitsMaterial(input)) return outcome("unknown");
     try {
@@ -115,21 +117,21 @@ for (const model of models) {
       if (!request) {
         const sharedReceiptIds: number[] = [];
         request = runSelectionScores(input, { scoreModel: model }, (id) => sharedReceiptIds.push(id)).then(
-          (scores) => ({ scores, receiptIds: sharedReceiptIds, error: null }),
-          (error: unknown) => ({ scores: null, receiptIds: sharedReceiptIds, error: String(error).slice(0, 200) }),
+          (scores) => ({ scores, receiptIds: sharedReceiptIds, error: null, unavailable: false }),
+          (error: unknown) => ({ scores: null, receiptIds: sharedReceiptIds, error: String(error).slice(0, 200), unavailable: unavailableFailure(error) }),
         );
         scoreRequests.set(key, request);
       }
       const shared = await request;
       receiptIds.push(...shared.receiptIds);
-      if (shared.error) return outcome(null, null, shared.error);
+      if (shared.error) return outcome(null, null, shared.error, shared.unavailable);
       // Model output is independent of source tier; the decision threshold is not.
       return outcome("pass", shared.scores ? { ...shared.scores, threshold } : null);
     } catch (error) {
-      return outcome(null, null, String(error).slice(0, 200));
+      return outcome(null, null, String(error).slice(0, 200), unavailableFailure(error));
     }
   });
-  const metrics = selectionMetrics(results.map((x) => ({ gold: x.r.gold.decision, decision: decide(x) })));
+  const metrics = selectionMetrics(results.map((x) => ({ gold: x.r.gold.decision, decision: decide(x), unavailable: x.unavailable })));
   const mistakes: Array<Record<string, unknown>> = [];
   for (const x of results) {
     const pred = decide(x);
@@ -146,8 +148,9 @@ for (const model of models) {
     wallSeconds: Math.round((performance.now() - started) / 1000),
   };
   console.log(JSON.stringify(summary));
-  // Threshold sweep keeps valid-output metrics, while coverage and completeAcc charge decisive failures.
-  const thresholdCases = results.map((x) => ({ gold: x.r.gold.decision, available: x.error === null, passed: x.relevance === "pass", scores: x.scores }));
+  // Threshold sweep keeps valid-output metrics, while coverage and completeAcc charge decisive failures
+  // (infrastructure failures excluded, as in the summary above).
+  const thresholdCases = results.map((x) => ({ gold: x.r.gold.decision, available: x.error === null, unavailable: x.unavailable, passed: x.relevance === "pass", scores: x.scores }));
   const sweep = [];
   for (let t = defaults.sweep[0]; t <= defaults.sweep[1]; t += 2) {
     sweep.push(selectionThresholdMetrics(thresholdCases, t));
@@ -165,6 +168,7 @@ for (const model of models) {
     relevance: x.relevance,
     receiptId: x.receiptIds[0] ?? null,
     error: x.error,
+    unavailable: x.unavailable,
   }));
   report[model] = { summary, sweep, mistakes, cases };
 }
