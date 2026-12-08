@@ -19,16 +19,16 @@ export const PRESETS: Record<string, ModelPreset> = {
     scoreCall: { temperature: 1, maxTokens: 65_536, timeoutMs: 180_000 },
   },
   // DeepSeek Flash reasons by default; structured tasks switch it off. deepseek-flash-think keeps it on,
-  // with room in the output for the reasoning. 这里的 fallbackFor 让它接在 minimax-m3.1-flash 之后，
-  // 成为默认模型的第三道备用。
+  // with room in the output for the reasoning. 这里的 fallbackFor 让它直接接在主力模型之后：官方 MiniMax
+  // 端点的密钥失效后不再进备用链，不再有中间那一跳。
   "deepseek-flash": {
     service: "deepseek", model: "deepseek-flash", baseUrlEnv: "DEEPSEEK_BASE_URL", apiKeyEnv: "DEEPSEEK_API_KEY",
     extra: { thinking: { type: "disabled" } }, jsonMode: true,
     fallbackFor: {
-      prefilter: "minimax-m3.1-flash", score: "minimax-m3.1-flash", understand: "minimax-m3.1-flash",
-      summarize: "minimax-m3.1-flash", wording: "minimax-m3.1-flash", structure: "minimax-m3.1-flash",
-      group: "minimax-m3.1-flash", groupReview: "minimax-m3.1-flash", digest: "minimax-m3.1-flash",
-      report: "minimax-m3.1-flash", translate: "minimax-m3.1-flash", opportunity: "minimax-m3.1-flash",
+      prefilter: "default", score: "hy4-flash-think", understand: "default",
+      summarize: "default", wording: "default", structure: "default",
+      group: "hy4-flash-think", groupReview: "hy4-flash-think", digest: "hy4-flash-think",
+      report: "hy4-flash-think", translate: "default", opportunity: "hy4-flash-think",
     },
   },
   "deepseek-flash-think": {
@@ -49,18 +49,6 @@ export const PRESETS: Record<string, ModelPreset> = {
   "qwen3-vl-flash": {
     service: "dashscope", model: "qwen3-vl-flash", baseUrlEnv: "DASHSCOPE_BASE_URL", apiKeyEnv: "DASHSCOPE_API_KEY",
     extra: { enable_thinking: false }, jsonMode: false, vision: true,
-  },
-  // MiniMax（OpenAI 兼容），作为默认模型（本站是 TokenHub 上的 hy4-flash）和上面的 hy4-flash-think 的第一道
-  // 备用：它们限流或不可用时改用它。备用是一串：主力模型 → minimax-m3.1-flash → deepseek-flash（见它自己的 fallbackFor）。
-  // 它和主力模型一样先想再答，保留低强度推理，并给推理留出输出额度。
-  "minimax-m3.1-flash": {
-    service: "minimax", model: "MiniMax-M3.1-Flash", baseUrlEnv: "MINIMAX_BASE_URL", apiKeyEnv: "MINIMAX_API_KEY",
-    extra: { reasoning_effort: "low" }, reasoningTokens: 4000, jsonMode: true,
-    fallbackFor: {
-      prefilter: "default", score: "hy4-flash-think", understand: "default", summarize: "default", wording: "default",
-      structure: "default", group: "hy4-flash-think", groupReview: "hy4-flash-think", digest: "hy4-flash-think",
-      report: "hy4-flash-think", translate: "default", opportunity: "hy4-flash-think",
-    },
   },
   // 同一个 hy4-flash，开着思考，给评分、归组、事件综述和周报月报用；其余步骤走默认模型（.env 的 LLM_*，
   // 同一个模型关掉思考）。推理 token 和答案共用输出额度，所以多留一些（只是上限，用多少算多少）。
@@ -110,7 +98,7 @@ export const PRESETS: Record<string, ModelPreset> = {
     extra: { thinking: { type: "enabled" } }, reasoningTokens: 12000, jsonMode: true,
     scoreCall: { temperature: 1, maxTokens: 4096, timeoutMs: 180_000 },
   },
-  // 同一个 MiniMax-M3.1-Flash，走 TokenHub（线上第一道备用走官方端点，名字已被 minimax-m3.1-flash 占用）。
+  // 同一个 MiniMax-M3.1-Flash，走 TokenHub：官方端点的密钥已失效，这条不再进线上备用链，只留作评测对照。
   "minimax-m3.1-flash-llm": {
     service: "llm", model: "minimax-m3.1-flash", baseUrlEnv: "LLM_BASE_URL", apiKeyEnv: "LLM_API_KEY",
     extra: { reasoning_effort: "low" }, reasoningTokens: 4000, jsonMode: true,
