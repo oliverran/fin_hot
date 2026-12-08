@@ -23,6 +23,8 @@ const DEFAULT_PERCENT = 80;
 const DEFAULT_TOLERANCE = 1;
 /** 容差上限，与后端一致。 */
 const MAX_TOLERANCE = 20;
+/** 有效标的所需的最少相似区间样本数，与后端一致：样本太少的比例不可外推。 */
+const MIN_MATCHES = 3;
 /** 回测结果按日展示时最多渲染多少行（完整结果仍在汇总里）。 */
 const BACKTEST_ROWS = 200;
 
@@ -74,7 +76,7 @@ interface ScreenHit extends Instrument {
   baseline: Outcome;
 }
 
-interface ScreenResponse { window: number; horizon: number; percent: number; tolerance: number; count: number; results: ScreenHit[] }
+interface ScreenResponse { window: number; horizon: number; percent: number; tolerance: number; minMatches: number; count: number; results: ScreenHit[] }
 
 /** 回测结果按日的一行。 */
 interface BacktestDay { date: string; picks: number; hits: number; rate: number; meanForward: number }
@@ -84,6 +86,8 @@ interface BacktestResponse {
   horizon: number;
   percent: number;
   tolerance: number;
+  /** 有效标的所需的最少相似区间样本数。 */
+  minMatches: number;
   /** 有足够历史、参与回测的标的数。 */
   instruments: number;
   start: string | null;
@@ -94,8 +98,36 @@ interface BacktestResponse {
   hits: number;
   rate: number;
   meanForward: number;
+  /** 入选时的历史比例（样本内）；旧快照可能缺省。 */
+  matchedRate: number | null;
+  /** 同期全历史无条件上涨比例（样本外对照）；旧快照可能缺省。 */
+  baseline: number | null;
   daily: BacktestDay[];
 }
+
+/** 每日自动回测的一行快照（运行日 + 口径 + 汇总，不含逐日明细）。 */
+interface BacktestRun {
+  date: string;
+  window: number;
+  horizon: number;
+  percent: number;
+  tolerance: number;
+  minMatches: number;
+  instruments: number;
+  start: string | null;
+  end: string | null;
+  days: number;
+  picks: number;
+  hits: number;
+  rate: number;
+  meanForward: number;
+  /** 入选时的历史比例（样本内）；旧快照可能缺省。 */
+  matchedRate: number | null;
+  /** 同期全历史无条件上涨比例（样本外对照）；旧快照可能缺省。 */
+  baseline: number | null;
+}
+
+interface BacktestRunsResponse { runs: BacktestRun[] }
 
 /** 标的按「A 股 → 美股、指数 → 个股」分组，与国际惯例一致。 */
 const GROUPS = [
@@ -120,6 +152,17 @@ function signedPct(value: number, digits = 2): string {
 /** 涨用红（热）、跌用绿，与站内行情口径一致。 */
 function tone(value: number): string {
   return value > 0 ? "text-hot" : value < 0 ? "text-ok" : "text-ink-2";
+}
+
+/** 比例的 95% Wilson 置信区间（小数）：小样本下比正态近似可靠，样本越多区间越窄。n ≤ 0 时退化为 [0, 0]。 */
+function wilson(rate: number, n: number): [number, number] {
+  if (n <= 0) return [0, 0];
+  const z = 1.96;
+  const z2 = z * z;
+  const denom = 1 + z2 / n;
+  const center = (rate + z2 / (2 * n)) / denom;
+  const half = (z * Math.sqrt((rate * (1 - rate)) / n + z2 / (4 * n * n))) / denom;
+  return [Math.max(0, center - half), Math.min(1, center + half)];
 }
 
 /** 一行状态提示：读取中、出错、空结果。 */
@@ -257,12 +300,41 @@ function OutcomeCard({ label, hint, outcome }: { label: string; hint: string; ou
   );
 }
 
-/** 一个指标卡：大数字 + 说明。 */
-function Stat({ label, value, tone: color }: { label: string; value: ReactNode; tone?: string }) {
+/** 一个指标卡：大数字 + 说明，可选一行小字补充（如置信区间）。 */
+function Stat({ label, value, tone: color, hint }: { label: string; value: ReactNode; tone?: string; hint?: ReactNode }) {
   return (
     <div className="rounded-card border border-line bg-surface px-4 py-3">
       <p className="text-[11.5px] text-ink-4">{label}</p>
       <p className={`num mt-1 text-[22px] font-bold leading-none ${color ?? "text-ink"}`}>{value}</p>
+      {hint ? <p className="mt-1.5 text-[11px] leading-[1.5] text-ink-4">{hint}</p> : null}
+    </div>
+  );
+}
+
+/**
+ * 命中率的三方对照：样本内比例（筛选当时看到的历史涨跌比例）、样本外命中率（入选后实际收涨比例，含 95% 区间）、
+ * 全历史基准（同一观察期的无条件上涨比例）。样本内比例高、命中率却贴近基准、区间又宽，说明差别多半来自小样本噪声。
+ */
+function RateCompare({ matchedRate, rate, baseline, picks }: { matchedRate: number | null; rate: number; baseline: number | null; picks: number }) {
+  const [lo, hi] = wilson(rate, picks);
+  const gap = baseline === null ? null : rate - baseline;
+  return (
+    <div className="mt-3">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <Stat label="样本内比例（筛选时看到）" value={matchedRate === null ? "—" : pct(matchedRate)} hint="恒 ≥ 设定的上涨比例门槛" />
+        <Stat
+          label="样本外命中率（入选后实际）"
+          value={pct(rate)}
+          tone={rate >= 0.5 ? "text-hot" : "text-ok"}
+          hint={<>95% 区间 {pct(lo)} ~ {pct(hi)}（{picks} 次）</>}
+        />
+        <Stat label="全历史基准（无条件）" value={baseline === null ? "—" : pct(baseline)} hint="同一观察期、不看历史相似" />
+      </div>
+      <p className="mt-3 text-[12px] leading-[1.75] text-ink-4">
+        样本内比例是筛选当时看到的历史涨跌比例，样本外命中率是入选后真正收涨的比例，基准是同一标的、同一观察期在全部交易日的无条件上涨比例。
+        {gap === null ? null : <> 命中率比基准{gap >= 0 ? "高" : "低"} <span className="num">{pct(Math.abs(gap))}</span>。</>}
+        若样本内比例高、命中率却贴近基准、且置信区间很宽，说明差距多半来自小样本噪声，而不是策略有效。
+      </p>
     </div>
   );
 }
@@ -662,7 +734,9 @@ function ScreenView({ onPick }: { onPick: (code: string) => void }) {
           >
             {loading ? "筛选中…" : "开始筛选"}
           </button>
-          <span className="text-[11.5px] text-ink-4">按当前窗口与往后参数，在全部标的里找出相似区间后市上涨比例 ≥ 阈值的标的。</span>
+          <span className="text-[11.5px] text-ink-4">
+            按当前窗口与往后参数，在全部标的里找出相似区间后市上涨比例 ≥ 阈值、且相似区间样本 ≥ {MIN_MATCHES} 段的标的（样本太少的比例不可外推）。
+          </span>
         </div>
       </section>
 
@@ -708,8 +782,12 @@ function ScreenView({ onPick }: { onPick: (code: string) => void }) {
   );
 }
 
-/** 回测视图：以筛选参数为锚点，逐日滚动看这套参数的历史准确率。 */
+/** 回测视图：默认展示每日自动回测的快照与历史轨迹，另留一个可换口径的手动回测入口。 */
 function BacktestView() {
+  // 每日自动回测：打开页面就读最近若干天的快照，不必手动触发。
+  const [runs, setRuns] = useState<BacktestRun[] | null>(null);
+  const [runsFailed, setRunsFailed] = useState(false);
+  // 手动回测：换成别的口径时跑一次（不落库），结果只在本次会话里看。
   const [days, setDays] = useState<number>(WINDOWS[0]);
   const [ahead, setAhead] = useState<number>(HORIZONS[0]);
   const [percent, setPercent] = useState<number>(DEFAULT_PERCENT);
@@ -717,6 +795,17 @@ function BacktestView() {
   const [result, setResult] = useState<BacktestResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/api/analogs/backtests", { signal: controller.signal })
+      .then((res) => (res.ok ? (res.json() as Promise<BacktestRunsResponse>) : Promise.reject(new Error("api"))))
+      .then((body) => setRuns(body.runs))
+      .catch(() => {
+        if (!controller.signal.aborted) setRunsFailed(true);
+      });
+    return () => controller.abort();
+  }, []);
 
   const run = () => {
     setLoading(true);
@@ -733,12 +822,87 @@ function BacktestView() {
       });
   };
 
+  const latest = runs?.[0] ?? null;
   const rows = result ? [...result.daily].slice(-BACKTEST_ROWS).reverse() : [];
 
   return (
     <div className="mt-4">
       <section className="rounded-card border border-line bg-surface p-4 sm:p-5">
-        <Params days={days} ahead={ahead} percent={percent} tolerance={tolerance} onDays={setDays} onAhead={setAhead} onPercent={setPercent} onTolerance={setTolerance} />
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h3 className="text-[13px] font-semibold text-ink-2">每日自动回测</h3>
+          {latest && (
+            <span className="text-[11.5px] text-ink-4">
+              最近一次 <span className="num">{latest.date}</span>（北京日）
+            </span>
+          )}
+        </div>
+        <p className="mt-2 text-[12px] leading-[1.75] text-ink-4">
+          每个交易日收盘后（北京时间清晨）自动按固定口径回测一次并落库；这一栏直接读最近的结果与历史轨迹，不用手动触发。
+        </p>
+        {runsFailed ? (
+          <Notice kind="error">读取自动回测结果失败，请稍后重试。</Notice>
+        ) : !runs ? (
+          <Notice>正在读取…</Notice>
+        ) : !latest ? (
+          <Notice>还没有自动回测结果：等收盘后的定时任务跑过一次，这里就会出现。</Notice>
+        ) : (
+          <>
+            <div className="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-3">
+              <Stat label="入选次数" value={`${latest.hits} / ${latest.picks}`} />
+              <Stat label="有信号的交易日" value={`${latest.days} 天`} />
+              <Stat label="覆盖标的" value={`${latest.instruments} 只`} />
+            </div>
+            <RateCompare matchedRate={latest.matchedRate} rate={latest.rate} baseline={latest.baseline} picks={latest.picks} />
+            <p className="mt-3 text-[12px] leading-[1.75] text-ink-4">
+              最近一次口径：观察 <span className="num">{latest.window}</span> 日、往后看 <span className="num">{latest.horizon}</span> 日、上涨比例 ≥{" "}
+              <span className="num">{latest.percent}%</span>、涨跌幅容差 ±<span className="num">{latest.tolerance}</span> 个百分点、相似区间样本 ≥{" "}
+              <span className="num">{latest.minMatches}</span> 段
+              {latest.start && latest.end ? <>，区间 <span className="num">{latest.start}</span> ~ <span className="num">{latest.end}</span></> : null}。
+            </p>
+            <section className="mt-4 rounded-card border border-line bg-bg-sunk/40">
+              <div className="flex items-baseline justify-between border-b border-line-soft px-4 py-3">
+                <h3 className="text-[13px] font-semibold text-ink-2">历史轨迹</h3>
+                <span className="text-[11.5px] text-ink-4">每天一行，共 {runs.length} 天</span>
+              </div>
+              <div className="max-h-[26rem] overflow-y-auto">
+                <table className="w-full text-right">
+                  <thead className="sticky top-0 bg-bg-sunk/40">
+                    <tr className="text-[11.5px] text-ink-4">
+                      <th className="px-4 py-2 text-left font-normal">运行日</th>
+                      <th className="px-3 py-2 font-normal">标的</th>
+                      <th className="px-3 py-2 font-normal">入选 / 上涨</th>
+                      <th className="px-3 py-2 font-normal">样本内</th>
+                      <th className="px-3 py-2 font-normal">准确率</th>
+                      <th className="px-4 py-2 font-normal">基准</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line-soft">
+                    {runs.map((row) => (
+                      <tr key={row.date} className="text-[12.5px]">
+                        <td className="num px-4 py-1.5 text-left text-ink-2">{row.date}</td>
+                        <td className="num px-3 py-1.5 text-ink-3">{row.instruments}</td>
+                        <td className="num px-3 py-1.5 text-ink-3">{row.picks} / {row.hits}</td>
+                        <td className="num px-3 py-1.5 text-ink-4">{row.matchedRate === null ? "—" : pct(row.matchedRate)}</td>
+                        <td className={`num px-3 py-1.5 font-medium ${row.rate >= 0.5 ? "text-hot" : "text-ok"}`}>{pct(row.rate)}</td>
+                        <td className="num px-4 py-1.5 text-ink-4">{row.baseline === null ? "—" : pct(row.baseline)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </>
+        )}
+      </section>
+
+      <section className="mt-5 rounded-card border border-line bg-surface p-4 sm:p-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h3 className="text-[13px] font-semibold text-ink-2">自定义口径回测</h3>
+          <span className="text-[11.5px] text-ink-4">换参数随时跑一次，不落库</span>
+        </div>
+        <div className="mt-3">
+          <Params days={days} ahead={ahead} percent={percent} tolerance={tolerance} onDays={setDays} onAhead={setAhead} onPercent={setPercent} onTolerance={setTolerance} />
+        </div>
         <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
           <button
             type="button"
@@ -759,16 +923,16 @@ function BacktestView() {
           <Notice>这套参数在历史里没有筛出过标的，调低比例或换一组窗口参数再试。</Notice>
         ) : (
           <>
-            <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
-              <Stat label="总体准确率" value={pct(result.rate)} tone={result.rate >= 0.5 ? "text-hot" : "text-ok"} />
+            <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-3">
               <Stat label="入选次数" value={`${result.hits} / ${result.picks}`} />
               <Stat label="有信号的交易日" value={`${result.days} 天`} />
               <Stat label="平均后续涨跌" value={signedPct(result.meanForward)} tone={tone(result.meanForward)} />
             </div>
+            <RateCompare matchedRate={result.matchedRate} rate={result.rate} baseline={result.baseline} picks={result.picks} />
             <p className="mt-3 text-[12px] leading-[1.75] text-ink-4">
               口径：观察 <span className="num">{result.window}</span> 日、往后看 <span className="num">{result.horizon}</span> 日、上涨比例 ≥{" "}
-              <span className="num">{result.percent}%</span>、涨跌幅容差 ±<span className="num">{result.tolerance}</span> 个百分点；覆盖{" "}
-              <span className="num">{result.instruments}</span> 只标的
+              <span className="num">{result.percent}%</span>、涨跌幅容差 ±<span className="num">{result.tolerance}</span> 个百分点、相似区间样本 ≥{" "}
+              <span className="num">{result.minMatches}</span> 段；覆盖 <span className="num">{result.instruments}</span> 只标的
               {result.start && result.end ? <>，区间 <span className="num">{result.start}</span> ~ <span className="num">{result.end}</span></> : null}。
               准确率 = 入选后收涨的次数 ÷ 全部入选次数；同一天多只标的各计一次。
             </p>
@@ -823,8 +987,8 @@ export default function AnalogsPage() {
         </h1>
         <p className="mt-2 max-w-[52em] text-[13.5px] leading-[1.8] text-ink-3">
           把某只标的最近 3 / 5 / 7 个交易日的每日涨跌当模板，在它自己的历史里找出每一天涨跌方向一致、涨跌幅也接近（在容差内）的若干区间，
-          统计这些区间之后 1 / 3 个交易日的涨跌。同一套口径还能筛选全部达标标的、并按日回测这套参数的历史准确率。纯粹从价格数据出发，
-          只是历史样本的统计，不是预测。
+          统计这些区间之后 1 / 3 个交易日的涨跌。同一套口径还能筛选全部达标标的（相似区间样本至少 3 段）、并按日回测这套参数的历史准确率；
+          收盘后每天自动回测一次并留档，打开回测页即可看到轨迹。纯粹从价格数据出发，只是历史样本的统计，不是预测。
         </p>
       </header>
 

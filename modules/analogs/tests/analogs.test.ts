@@ -1,14 +1,18 @@
 // 以史为鉴模块的算法、取数与对外接口。
 // 算法只用收盘价：相似区间要求逐日涨跌方向都与当前窗口一致、且每日涨跌幅之差不超过容差，再用每日涨跌幅的
-// 皮尔逊相关排序挑展示段，统计其后 H 日收涨的比例，并与全历史基准并列；筛选与回测复用同一套口径。
-// 取数覆盖腾讯日线响应解析（开高低收）与首次补齐的翻页；接口验证公开读得到、参数不合法回 400、后台未登录回 401。
-// 全程不访问任何外部服务：腾讯响应与翻页都用本地假数据，库只用本模块自己的 analogs_quotes。
+// 皮尔逊相关排序挑展示段，统计其后 H 日收涨的比例，并与全历史基准并列；筛选与回测复用同一套口径，
+// 且都要求相似区间样本不少于 MIN_MATCHES（否则比例不可外推）。
+// 取数覆盖腾讯日线响应解析（开高低收）与首次补齐的翻页；每日自动回测的汇总写入 analogs_backtests 后能按运行日读回。
+// 接口验证公开读得到、参数不合法回 400、后台未登录回 401。
+// 全程不访问任何外部服务：腾讯响应与翻页都用本地假数据，库只用本模块自己的 analogs_quotes 与 analogs_backtests。
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { buildApp } from "../../../apps/api/src/app.ts";
 import { closeDb, sql } from "@aihot/backend/db";
 import { installModules } from "@aihot/backend/modules";
-import { analyze, backtest, pearson, screen, type Bar } from "../backend/analog.ts";
+import { beijingDate } from "@aihot/contracts/time";
+import { analyze, backtest, MIN_MATCHES, pearson, screen, type Bar } from "../backend/analog.ts";
+import { recentBacktestRuns, saveBacktestRun } from "../backend/backtests.ts";
 import { backfillQuoteBars, coverage, parseQuoteBars, type QuoteBar } from "../backend/quotes.ts";
 import { SELF_FETCHED, type Instrument } from "../universe.ts";
 import analogs from "../server.ts";
@@ -51,6 +55,7 @@ before(async () => {
 
 after(async () => {
   await sql`DELETE FROM analogs_quotes WHERE code = 'AAPL'`;
+  await sql`DELETE FROM analogs_backtests`;
   await app.close();
   installModules([]);
   await closeDb();
@@ -128,6 +133,9 @@ test("筛选：达到阈值才命中，正好等于阈值也算命中", () => {
   assert.ok(hit);
   assert.equal(hit.matched.upProbability, stats.matched.upProbability);
   assert.equal(screen(bars, 3, 1, stats.matched.upProbability + 0.01, TOL), null);
+  // 相似区间样本少于 3 段时不算有效标的，即使上涨比例达标。
+  assert.ok(analyze(periodic(14), 3, 1, 5, TOL));
+  assert.equal(screen(periodic(14), 3, 1, 0, TOL), null);
   // 历史不足的序列不参与筛选。
   assert.equal(screen(periodic(5), 3, 1, 0, TOL), null);
 });
@@ -135,12 +143,40 @@ test("筛选：达到阈值才命中，正好等于阈值也算命中", () => {
 test("回测：单边上涨的序列里每天入选且全部命中；阈值过高则没有信号", () => {
   const bars = Array.from({ length: 30 }, (_, i) => ({ date: isoDay(i), close: 100 + i }));
   const points = backtest(bars, 3, 1, 0.8, TOL);
-  // 从「已实现至少 2 个样本」那天（第 2*3+1+1=8 天）起，到还看得满 H 日的那天（第 28 天），每天一个信号。
-  assert.equal(points.length, 21);
+  // 起步隔出 2*3+1+1=8 天的历史，再等桶内已实现样本凑够 MIN_MATCHES=3 后（第 10 天）开始入选，到还看得满 H 日的那天（第 28 天）为止。
+  assert.equal(points.length, 19);
   assert.ok(points.every((point) => point.picks === 1 && point.hits === 1));
-  assert.equal(points[0]!.date, isoDay(8));
+  // 样本内比例：单边上涨里历史相似区间全部收涨，即筛选时看到的就是 100%。
+  assert.ok(points.every((point) => point.matchedRate === 1));
+  assert.equal(points[0]!.date, isoDay(10));
   // 比例要求 100% 以上时没有任何一天达标。
   assert.equal(backtest(bars, 3, 1, 1.01, TOL).length, 0);
+});
+
+test("每日快照：写入后按运行日读回，同一天重跑只覆盖那一行", async () => {
+  const params = { window: 3, horizon: 1, percent: 80, tolPercent: 1 };
+  const summary = { instruments: 12, start: isoDay(0), end: isoDay(29), days: 10, picks: 30, hits: 24, rate: 0.8, meanForward: 0.01, matchedRate: 0.85, baseline: 0.52 };
+  const saved = await saveBacktestRun(params, summary);
+  assert.equal(saved.date, beijingDate(new Date()));
+  assert.equal(saved.minMatches, MIN_MATCHES);
+
+  // 同一天再跑一次：覆盖同一行，不新增。
+  await saveBacktestRun(params, { ...summary, picks: 40, hits: 36, rate: 0.9, matchedRate: 0.82, baseline: 0.5 });
+  const runs = await recentBacktestRuns(30);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0]!.date, beijingDate(new Date()));
+  assert.equal(runs[0]!.window, 3);
+  assert.equal(runs[0]!.horizon, 1);
+  assert.equal(runs[0]!.percent, 80);
+  assert.equal(runs[0]!.tolerance, 1);
+  assert.equal(runs[0]!.minMatches, MIN_MATCHES);
+  assert.equal(runs[0]!.picks, 40);
+  assert.equal(runs[0]!.hits, 36);
+  assert.equal(runs[0]!.rate, 0.9);
+  assert.equal(runs[0]!.matchedRate, 0.82);
+  assert.equal(runs[0]!.baseline, 0.5);
+  assert.equal(runs[0]!.start, isoDay(0));
+  assert.equal(runs[0]!.end, isoDay(29));
 });
 
 test("腾讯日线响应解析：取开高低收，坏行整页报错", () => {
@@ -217,7 +253,7 @@ test("接口：公开读得到，参数不合法回 400，后台未登录回 401
 
   const open = await app.inject({ method: "GET", url: "/api/analogs?code=AAPL&n=3&h=1" });
   assert.equal(open.statusCode, 200);
-  assert.equal(open.headers["cache-control"], "no-store");
+  assert.equal(open.headers["cache-control"], "public, max-age=300, s-maxage=300, must-revalidate");
   const body = open.json() as {
     instrument: { code: string };
     result: { matches: unknown[]; matchedCount: number; matched: { count: number }; baseline: { count: number } } | null;
@@ -242,6 +278,11 @@ test("接口：公开读得到，参数不合法回 400，后台未登录回 401
   assert.equal((await app.inject({ method: "GET", url: "/api/analogs/screen?n=3&h=1&p=120" })).statusCode, 400);
   assert.equal((await app.inject({ method: "GET", url: "/api/analogs/screen?n=4&h=1&p=80" })).statusCode, 400);
   assert.equal((await app.inject({ method: "GET", url: "/api/analogs/backtest?n=3&h=2&p=80" })).statusCode, 400);
+
+  // 每日自动回测的最新快照与历史轨迹：公开读得到。
+  const runs = await app.inject({ method: "GET", url: "/api/analogs/backtests" });
+  assert.equal(runs.statusCode, 200);
+  assert.ok(Array.isArray((runs.json() as { runs: unknown[] }).runs));
 
   assert.equal((await app.inject({ method: "GET", url: "/api/admin/analogs" })).statusCode, 401);
   assert.equal((await app.inject({ method: "POST", url: "/api/admin/analogs/refresh" })).statusCode, 401);

@@ -16,6 +16,9 @@ export interface Bar {
   low?: number;
 }
 
+/** 一个标的算「有效」所需的最少相似区间样本数：样本太少的比例不可外推，筛选与回测都用这个下限。 */
+export const MIN_MATCHES = 3;
+
 /** 一个历史匹配区间。 */
 export interface Match {
   /** 区间最后一个交易日（YYYY-MM-DD），也是「从这一天起往后看 H 日」的起点。 */
@@ -195,12 +198,12 @@ export interface Screen {
 }
 
 /**
- * 筛选：按当前窗口口径算相似区间后市上涨比例，≥ threshold 才算合格，否则返回 null。
- * 与 analyze 同一套口径（方向一致 + 涨跌幅在容差内 + 同一 H 日），只是不挑展示段。
+ * 筛选：按当前窗口口径算相似区间后市上涨比例，相似区间样本数不少于 MIN_MATCHES、且比例 ≥ threshold 才算合格，
+ * 否则返回 null。与 analyze 同一套口径（方向一致 + 涨跌幅在容差内 + 同一 H 日），只是不挑展示段。
  */
 export function screen(bars: readonly Bar[], window: number, horizon: number, threshold: number, tolerance: number): Screen | null {
   const result = analyze(bars, window, horizon, 1, tolerance);
-  if (!result || result.matched.upProbability < threshold) return null;
+  if (!result || result.matchedCount < MIN_MATCHES || result.matched.upProbability < threshold) return null;
   return {
     asOf: result.asOf,
     windowStart: result.windowStart,
@@ -217,13 +220,15 @@ export interface BacktestPoint {
   picks: number;
   hits: number;
   sumForward: number;
+  /** 入选时用到的历史相似区间上涨比例（样本内，即筛选当时看到的比例，恒 ≥ threshold）。 */
+  matchedRate: number;
 }
 
 /**
  * 逐日滚动回测一只标的：对历史上每个交易日 D，用「D 当天为止」的历史（方向一致、涨跌幅在容差内、窗口结束日
- * 不晚于 D-window-horizon 的窗口）算出相似区间后市上涨比例，比例 ≥ threshold 就算当天入选；再看它随后 H 个
- * 交易日是否收涨。与 analyze 用的是同一套候选口径（窗口的未来 H 日不与当前窗口重叠），所以筛选与回测结果自洽。
- * 按方向把已实现窗口分桶（方向相同的才可能相似），桶内再逐个比幅度，避免每天全量重扫。
+ * 不晚于 D-window-horizon 的窗口）算出相似区间后市上涨比例，相似区间样本数不少于 MIN_MATCHES、比例 ≥ threshold
+ * 就算当天入选；再看它随后 H 个交易日是否收涨。与 analyze 用的是同一套候选口径（窗口的未来 H 日不与当前窗口
+ * 重叠），所以筛选与回测结果自洽。按方向把已实现窗口分桶（方向相同的才可能相似），桶内再逐个比幅度，避免每天全量重扫。
  * 只对「入选」的交易日产出记录。历史不足时返回空数组。
  */
 export function backtest(bars: readonly Bar[], window: number, horizon: number, threshold: number, tolerance: number): BacktestPoint[] {
@@ -241,11 +246,11 @@ export function backtest(bars: readonly Bar[], window: number, horizon: number, 
     if (list) list.push(entry);
     else buckets.set(keyAt(i), [entry]);
   };
-  // 起步要求已经实现了至少 2 个样本（与 analyze 最少 2 个候选窗口一致），避免用单个样本下判断。
+  // 起步至少隔出与 analyze 相同的最短历史（2*window+horizon+1）；真正入选还要桶内已实现样本 ≥ MIN_MATCHES。
   for (let d = 2 * window + horizon + 1; d + horizon <= length - 1; d++) {
     realize(d - window - horizon);
     const list = buckets.get(keyAt(d));
-    if (!list || list.length === 0) continue;
+    if (!list) continue;
     // 桶内窗口方向都与模板一致，这里只比每日幅度是否都在容差内。
     const template = returns(closes, d - window, d);
     let total = 0, up = 0;
@@ -254,11 +259,27 @@ export function backtest(bars: readonly Bar[], window: number, horizon: number, 
       total += 1;
       if (entry.up) up += 1;
     }
-    if (total === 0 || up / total < threshold) continue;
+    if (total < MIN_MATCHES || up / total < threshold) continue;
     const forward = closes[d + horizon]! / closes[d]! - 1;
-    points.push({ date: bars[d]!.date, picks: 1, hits: forward > 0 ? 1 : 0, sumForward: forward });
+    points.push({ date: bars[d]!.date, picks: 1, hits: forward > 0 ? 1 : 0, sumForward: forward, matchedRate: up / total });
   }
   return points;
+}
+
+/**
+ * 一只标的的全历史无条件基准：能看满 H 个交易日的交易日里，之后 H 日收涨的比例。
+ * 与 analyze 的 baseline 同一口径，用来判断入选标的的命中率是否真的高出常态（样本外对照）。历史不足时返回 null。
+ */
+export function baselineUpRate(bars: readonly Bar[], window: number, horizon: number): number | null {
+  const last = bars.length - 1;
+  if (bars.length < window + horizon + 1) return null;
+  let up = 0;
+  let count = 0;
+  for (let s = window; s + horizon <= last; s++) {
+    count += 1;
+    if (bars[s + horizon]!.close > bars[s]!.close) up += 1;
+  }
+  return count ? up / count : null;
 }
 
 /** 画图用的一根日线：蜡烛图要求开高低收齐全。 */

@@ -1,17 +1,20 @@
 // 以史为鉴模块的后端插口。
 // 1) 公开读取：GET /api/analogs 拿某标的最近 N 日走势在历史里找相似区间（逐日方向一致、涨跌幅在容差 t 内），
 //    给出后续 H 日上涨概率，并附上每个区间的日线切片供页面画 K 线；GET /api/analogs/instruments 列出可分析的标的。
-//    GET /api/analogs/screen 用同一套口径筛出全部合格标的；GET /api/analogs/backtest 逐日滚动回测筛选参数的历史准确率。
+//    GET /api/analogs/screen 用同一套口径筛出全部合格标的；GET /api/analogs/backtest 逐日滚动回测筛选参数的历史准确率；
+//    GET /api/analogs/backtests 读每日自动回测留下的快照（见第 3 条）。
 // 2) 后台：GET /api/admin/analogs 看自抓日线（美股个股与部分 A 股宽基）的覆盖；
 //    POST /api/admin/analogs/refresh 手动刷新。
-// 3) 排程：美股收盘后（北京时间次日清晨）抓一次自抓标的的日线（schedules）。
+// 3) 排程：美股收盘后（北京时间次日清晨）抓一次自抓标的的日线；日线刷新后再按页面默认口径自动回测一次，
+//    把汇总写进 analogs_backtests，读者打开回测页直接看到最近结果与历史轨迹。
 // 纯数学，不调用任何模型。
 import type { FastifyInstance } from "fastify";
 import { defineServerModule } from "@aihot/backend/modules";
 import { adminHandler } from "@aihot/api/routes/admin-auth";
 import { instruments, type Instrument } from "./universe.ts";
 import { loadSeries, loadCloses, type Bar } from "./backend/series.ts";
-import { analyze, backtest, chartSegments, screen, type Screen } from "./backend/analog.ts";
+import { analyze, backtest, baselineUpRate, chartSegments, screen, MIN_MATCHES, type Screen } from "./backend/analog.ts";
+import { recentBacktestRuns, saveBacktestRun, type BacktestSummary } from "./backend/backtests.ts";
 import { coverage, refreshAll } from "./backend/quotes.ts";
 
 /** 允许的模板窗口与观察天数；与页面的选择一致。 */
@@ -24,6 +27,26 @@ const DEFAULT_TOLERANCE = 1;
 const MAX_TOLERANCE = 20;
 /** 画 K 线时在区间前后各留多少个交易日当上下文。 */
 const CHART_CONTEXT = 40;
+/** 每日自动回测的口径：页面默认值（观察 3 日、往后看 1 日、上涨比例 ≥ 80%、涨跌幅容差 ±1 点）。 */
+const DAILY_BACKTEST: Params = { window: 3, horizon: 1, threshold: 0.8, percent: 80, tolerance: 0.01, tolPercent: 1 };
+/** GET /api/analogs/backtests 默认回看多少天的快照（与 recentBacktestRuns 的上限一致）。 */
+const DEFAULT_RUN_DAYS = 30;
+/** 日线一天只在收盘后刷新一次，这些纯价格计算的结果让浏览器短期复用，避免每次点击都重算全量。 */
+const CACHE_CONTROL = "public, max-age=300, s-maxage=300, must-revalidate";
+
+/** 窗口 / 观察天数 / 上涨比例（百分数）/ 涨跌幅容差（百分点）四个筛选参数。 */
+interface Params {
+  window: number;
+  horizon: number;
+  /** 阈值的小数形式（0..1），算法用。 */
+  threshold: number;
+  /** 阈值的百分数形式（0..100），展示与落库用。 */
+  percent: number;
+  /** 容差的小数形式，算法用。 */
+  tolerance: number;
+  /** 容差的百分点形式，展示与落库用。 */
+  tolPercent: number;
+}
 
 /** 对外的标的信息（不含腾讯接口代码这类内部细节）。 */
 function publicInstrument(item: Instrument) {
@@ -51,7 +74,7 @@ async function allCloses(): Promise<Map<string, Bar[]>> {
 }
 
 /** 窗口 / 观察天数 / 上涨比例（百分数）/ 涨跌幅容差（百分点）四个筛选参数；不合法时返回 null。 */
-function readQuery(query: { n?: string; h?: string; p?: string; t?: string }): { window: number; horizon: number; threshold: number; percent: number; tolerance: number; tolPercent: number } | null {
+function readQuery(query: { n?: string; h?: string; p?: string; t?: string }): Params | null {
   const window = Math.floor(Number(query.n));
   const horizon = Math.floor(Number(query.h));
   const percent = Number(query.p);
@@ -63,12 +86,68 @@ function readQuery(query: { n?: string; h?: string; p?: string; t?: string }): {
   return { window, horizon, threshold: percent / 100, percent, tolerance: tolPercent / 100, tolPercent };
 }
 
+/** 回测结果：有信号标的的逐日明细 + 汇总；汇总字段与 /api/analogs/backtest 的响应一致。 */
+interface BacktestResult extends BacktestSummary {
+  /** 有入选标的的每一天：入选数、上涨数、当日准确率与平均后续涨跌。 */
+  daily: Array<{ date: string; picks: number; hits: number; rate: number; meanForward: number }>;
+}
+
+/** 对全部标的按给定口径逐日回测再按日汇总；路由与每日排程共用。 */
+async function runBacktest(params: Params): Promise<BacktestResult> {
+  const list = await instruments();
+  const map = await allCloses();
+  const daily = new Map<string, { picks: number; hits: number; sumForward: number }>();
+  let covered = 0;
+  // 样本内对照：入选时用到的历史比例之和；样本外基准：入选标的同期全历史无条件上涨比例之和。两者都按入选次数取平均。
+  let sumMatchedRate = 0;
+  let sumBaseline = 0;
+  for (const item of list) {
+    const bars = map.get(item.code);
+    if (!bars || bars.length < 2 * params.window + params.horizon + 2) continue;
+    covered += 1;
+    const base = baselineUpRate(bars, params.window, params.horizon);
+    for (const point of backtest(bars, params.window, params.horizon, params.threshold, params.tolerance)) {
+      const acc = daily.get(point.date) ?? { picks: 0, hits: 0, sumForward: 0 };
+      acc.picks += point.picks;
+      acc.hits += point.hits;
+      acc.sumForward += point.sumForward;
+      daily.set(point.date, acc);
+      sumMatchedRate += point.matchedRate;
+      sumBaseline += base ?? 0;
+    }
+  }
+  let picks = 0;
+  let hits = 0;
+  let sumForward = 0;
+  const rows = [...daily.entries()]
+    .map(([date, acc]) => ({ date, picks: acc.picks, hits: acc.hits, rate: acc.picks ? acc.hits / acc.picks : 0, meanForward: acc.picks ? acc.sumForward / acc.picks : 0 }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+  for (const row of rows) {
+    picks += row.picks;
+    hits += row.hits;
+    sumForward += row.meanForward * row.picks;
+  }
+  return {
+    instruments: covered,
+    start: rows[0]?.date ?? null,
+    end: rows.at(-1)?.date ?? null,
+    days: rows.length,
+    picks,
+    hits,
+    rate: picks ? hits / picks : 0,
+    meanForward: picks ? sumForward / picks : 0,
+    matchedRate: picks ? sumMatchedRate / picks : 0,
+    baseline: picks ? sumBaseline / picks : 0,
+    daily: rows,
+  };
+}
+
 export default defineServerModule({
   name: "analogs",
   http(app: FastifyInstance) {
     // 可分析的标的清单：A 股宽基与个股、美股宽基与个股。
     app.get("/api/analogs/instruments", async (_req, reply) => {
-      return reply.header("Cache-Control", "no-store").send({ instruments: (await instruments()).map(publicInstrument) });
+      return reply.header("Cache-Control", CACHE_CONTROL).send({ instruments: (await instruments()).map(publicInstrument) });
     });
     // 以史为鉴：把最近 N 日走势在历史里比对，返回后续 H 日的上涨概率、全历史基准，以及各区间的日线切片。
     app.get("/api/analogs", async (req, reply) => {
@@ -86,7 +165,7 @@ export default defineServerModule({
       const bars = await loadSeries(instrument);
       const result = analyze(bars, window, horizon, topN, tolPercent / 100);
       const chart = result ? chartSegments(bars, result, CHART_CONTEXT) : null;
-      return reply.header("Cache-Control", "no-store").send({ instrument: publicInstrument(instrument), tolerance: tolPercent, result, chart });
+      return reply.header("Cache-Control", CACHE_CONTROL).send({ instrument: publicInstrument(instrument), tolerance: tolPercent, result, chart });
     });
     // 筛选：按当前窗口口径算相似区间后市上涨比例，列出全部 ≥ 阈值的标的，按比例从高到低。
     app.get("/api/analogs/screen", async (req, reply) => {
@@ -102,45 +181,23 @@ export default defineServerModule({
         if (hit) results.push({ ...publicInstrument(item), ...hit });
       }
       results.sort((a, b) => b.matched.upProbability - a.matched.upProbability || b.matchedCount - a.matchedCount);
-      return reply.header("Cache-Control", "no-store").send({ window: params.window, horizon: params.horizon, percent: params.percent, tolerance: params.tolPercent, count: results.length, results });
+      return reply.header("Cache-Control", CACHE_CONTROL).send({ window: params.window, horizon: params.horizon, percent: params.percent, tolerance: params.tolPercent, minMatches: MIN_MATCHES, count: results.length, results });
     });
     // 回测：对历史上每个交易日，用当天的历史筛出合格标的，再看它们之后 H 日是否收涨；按日汇总准确率。
     app.get("/api/analogs/backtest", async (req, reply) => {
       const params = readQuery(req.query as { n?: string; h?: string; p?: string; t?: string });
       if (!params) return reply.code(400).send({ error: "Unsupported parameters" });
-      const list = await instruments();
-      const map = await allCloses();
-      const daily = new Map<string, { picks: number; hits: number; sumForward: number }>();
-      let covered = 0;
-      for (const item of list) {
-        const bars = map.get(item.code);
-        if (!bars || bars.length < 2 * params.window + params.horizon + 2) continue;
-        covered += 1;
-        for (const point of backtest(bars, params.window, params.horizon, params.threshold, params.tolerance)) {
-          const acc = daily.get(point.date) ?? { picks: 0, hits: 0, sumForward: 0 };
-          acc.picks += point.picks;
-          acc.hits += point.hits;
-          acc.sumForward += point.sumForward;
-          daily.set(point.date, acc);
-        }
-      }
-      let picks = 0;
-      let hits = 0;
-      let sumForward = 0;
-      const rows = [...daily.entries()]
-        .map(([date, acc]) => ({ date, picks: acc.picks, hits: acc.hits, rate: acc.picks ? acc.hits / acc.picks : 0, meanForward: acc.picks ? acc.sumForward / acc.picks : 0 }))
-        .sort((a, b) => a.date.localeCompare(b.date));
-      for (const row of rows) {
-        picks += row.picks;
-        hits += row.hits;
-        sumForward += row.meanForward * row.picks;
-      }
-      return reply.header("Cache-Control", "no-store").send({
-        window: params.window, horizon: params.horizon, percent: params.percent, tolerance: params.tolPercent, instruments: covered,
-        start: rows[0]?.date ?? null, end: rows.at(-1)?.date ?? null,
-        days: rows.length, picks, hits, rate: picks ? hits / picks : 0, meanForward: picks ? sumForward / picks : 0,
-        daily: rows,
+      const result = await runBacktest(params);
+      return reply.header("Cache-Control", CACHE_CONTROL).send({
+        window: params.window, horizon: params.horizon, percent: params.percent, tolerance: params.tolPercent, minMatches: MIN_MATCHES, ...result,
       });
+    });
+    // 每日自动回测：worker 按页面默认口径每天落一行快照，这里读最近若干天的轨迹给回测页直接展示，不必手动触发。
+    app.get("/api/analogs/backtests", async (req, reply) => {
+      const query = req.query as { days?: string };
+      const days = Math.floor(Number(query.days ?? DEFAULT_RUN_DAYS));
+      const runs = await recentBacktestRuns(Number.isFinite(days) ? days : DEFAULT_RUN_DAYS);
+      return reply.header("Cache-Control", CACHE_CONTROL).send({ runs });
     });
     app.get("/api/admin/analogs", adminHandler(async (_req, reply) => {
       return reply.send(await coverage());
@@ -160,6 +217,21 @@ export default defineServerModule({
       run: async () => {
         const out = await refreshAll();
         return { stocks: out.length, bars: out.reduce((sum, row) => sum + row.bars, 0) };
+      },
+    },
+    {
+      name: "analogs.backtest",
+      // 日线刷新之后（北京时间次日清晨 06:40）按页面默认口径回测一次，把当天汇总落进快照表。
+      // 纯本地价格统计，不访问外部服务、不调用模型，所以不设安全阀。
+      cron: "40 6 * * 2-6",
+      missed: "once",
+      run: async () => {
+        const summary = await runBacktest(DAILY_BACKTEST);
+        await saveBacktestRun(
+          { window: DAILY_BACKTEST.window, horizon: DAILY_BACKTEST.horizon, percent: DAILY_BACKTEST.percent, tolPercent: DAILY_BACKTEST.tolPercent },
+          summary,
+        );
+        return { instruments: summary.instruments, picks: summary.picks, hits: summary.hits, days: summary.days };
       },
     },
   ],
