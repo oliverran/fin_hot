@@ -23,13 +23,16 @@ import { sourceHealthWeekly } from "@aihot/backend/operations/reports";
 
 const collecting = process.env.COLLECT_ENABLED === "true";
 
+// Recurring jobs spread over distinct minutes instead of piling on the boundary: several scans of the
+// selected/queued sets at once saturate a small box's CPU and starve request handling, so the five- and
+// ten-minute jobs each keep their own offset within their period.
 const ENGINE_SCHEDULES: Scheduled[] = [
-  { name: "content.sweep", cron: "*/5 * * * *", run: sweepUnprocessed },
+  { name: "content.sweep", cron: "1,6,11,16,21,26,31,36,41,46,51,56 * * * *", run: sweepUnprocessed },
   // Full-text translations of newly selected items (model calls; off with MODEL_CALLS_ENABLED=false).
-  { name: "content.translate", cron: "*/5 * * * *", run: () => translatePending() },
-  { name: "hot.rank", cron: "*/5 * * * *", run: () => computeHotRanking() },
-  { name: "hot.snapshot", cron: "2 * * * *", run: () => snapshotHeat() },
-  { name: "stories.links", cron: "12 * * * *", run: linkRelatedStories },
+  { name: "content.translate", cron: "2,7,12,17,22,27,32,37,42,47,52,57 * * * *", run: () => translatePending() },
+  { name: "hot.rank", cron: "3,8,13,18,23,28,33,38,43,48,53,58 * * * *", run: () => computeHotRanking() },
+  { name: "hot.snapshot", cron: "10 * * * *", run: () => snapshotHeat() },
+  { name: "stories.links", cron: "20 * * * *", run: linkRelatedStories },
   // Every issue that is due and not written yet, each from its edition time (site/site.ts EDITION_TIMES)
   // at the next half hour; a missed or failed one at the next run.
   { name: "reports.compose", cron: "0,30 * * * *", missed: "once", run: () => composeDueReports() },
@@ -40,12 +43,12 @@ const ENGINE_SCHEDULES: Scheduled[] = [
   { name: "seo.indexnow", cron: "50 * * * *", missed: "once", run: () => submitIndexNow() },
   // Work a stopped process left half way becomes visible, and unknown paid requests get their one
   // automatic release; ops.alerts runs in parallel and sees the result by its next run at the latest.
-  { name: "ops.recover", cron: "*/10 * * * *", run: () => recoverStaleWork() },
-  { name: "ops.alerts", cron: "*/10 * * * *", run: () => checkAlerts() },
+  { name: "ops.recover", cron: "4,14,24,34,44,54 * * * *", run: () => recoverStaleWork() },
+  { name: "ops.alerts", cron: "9,19,29,39,49,59 * * * *", run: () => checkAlerts() },
   // One message with other follow-ups and their actual impact (nothing when there are none).
   { name: "ops.digest", cron: "0 9 * * *", missed: "once", run: () => sendDigest() },
   // Feedback that did not reach the internal Feishu chat when it was sent (off with FEISHU_INTERNAL_ENABLED).
-  { name: "feedback.forward", cron: "*/10 * * * *", run: () => forwardPendingFeedback() },
+  { name: "feedback.forward", cron: "5,15,25,35,45,55 * * * *", run: () => forwardPendingFeedback() },
   ...(backupConfigured() ? [{ name: "ops.backup", cron: "10 4 * * *", missed: "once" as const, run: () => runBackup() }] : []),
   { name: "reports.source-health", cron: "0 9 * * 1", missed: "once", run: () => sourceHealthWeekly() },
   ...(collecting

@@ -190,7 +190,7 @@ test("接口：公开页读得到，后台未登录回 401", async () => {
 
   const open = await app.inject({ method: "GET", url: "/api/opportunities?days=7" });
   assert.equal(open.statusCode, 200);
-  assert.equal(open.headers["cache-control"], "no-store");
+  assert.equal(open.headers["cache-control"], "public, max-age=300, s-maxage=300, must-revalidate");
   const body = open.json() as { days: Array<{ date: string; cards: unknown[] }>; updatedAt: string | null };
   assert.equal(body.days[0]!.date, today);
   assert.equal(body.days[0]!.cards.length, 1);

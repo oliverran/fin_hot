@@ -17,9 +17,10 @@ export default defineServerModule({
   },
   http(app: FastifyInstance) {
     // 公开读取：窗口天数由页面给（days），越界收敛到 1..90，默认最近 7 天。
+    // 结果每个交易日收盘后只生成一次，让浏览器短期复用即可。
     app.get("/api/opportunities", async (req, reply) => {
       const days = Math.floor(Number((req.query as { days?: string }).days));
-      return reply.header("Cache-Control", "no-store").send(await recentOpportunities(Number.isFinite(days) ? days : 7));
+      return reply.header("Cache-Control", "public, max-age=300, s-maxage=300, must-revalidate").send(await recentOpportunities(Number.isFinite(days) ? days : 7));
     });
     app.get("/api/admin/opportunities", adminHandler(async (req, reply) => {
       const days = Math.floor(Number((req.query as { days?: string }).days));
