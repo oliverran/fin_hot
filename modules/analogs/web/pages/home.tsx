@@ -78,6 +78,55 @@ interface ScreenHit extends Instrument {
 
 interface ScreenResponse { window: number; horizon: number; percent: number; tolerance: number; minMatches: number; count: number; results: ScreenHit[] }
 
+/** 规则口径下一只标的的统计（列表用）。 */
+interface RuleHit extends Instrument {
+  asOf: string;
+  matchedCount: number;
+  matched: Outcome;
+  baseline: Outcome;
+}
+
+interface RuleListResponse {
+  streak: number;
+  direction: "down" | "up";
+  /** 目标累计幅度（百分点）；null 表示不限。 */
+  move: number | null;
+  moveTolerance: number;
+  horizon: number;
+  /** 上涨比例阈值（百分数，0..100）；0 表示不筛。 */
+  percent: number;
+  minMatches: number;
+  count: number;
+  results: RuleHit[];
+}
+
+/** 规则命中的一段历史区间。 */
+interface RuleMatch {
+  date: string;
+  start: string;
+  /** 整段累计涨跌幅（小数，带符号）。 */
+  change: number;
+  forward: number;
+}
+
+interface RuleResult {
+  streak: number;
+  direction: "down" | "up";
+  move: number | null;
+  moveTolerance: number;
+  horizon: number;
+  asOf: string;
+  historyStart: string;
+  historyDays: number;
+  matchedCount: number;
+  matches: RuleMatch[];
+  matched: Outcome;
+  baseline: Outcome;
+}
+
+/** 单只标的的规则明细：符合区间与各区间日线切片。 */
+interface RuleDetailResponse { instrument: Instrument; moveTolerance: number; result: RuleResult | null; chart: { matches: ChartSegment[] } | null }
+
 /** 回测结果按日的一行。 */
 interface BacktestDay { date: string; picks: number; hits: number; rate: number; meanForward: number }
 
@@ -782,6 +831,326 @@ function ScreenView({ onPick }: { onPick: (code: string) => void }) {
   );
 }
 
+/** 一条固定规则的中文描述，如「连跌 5 日」「连跌 5 日且累计跌幅 ≈ 5%（±1 点）」。 */
+function ruleText(streak: number, direction: "down" | "up", move: number | null, moveTolerance: number): string {
+  const base = `${direction === "down" ? "连跌" : "连涨"} ${streak} 日`;
+  if (move === null) return base;
+  return `${base}、且累计${direction === "down" ? "跌" : "涨"}幅 ≈ ${move}%（±${moveTolerance} 点）`;
+}
+
+/**
+ * 规则视图：把「连续 N 日同向、累计幅度可限定」这套固定规则套进全部标的历史，列出符合区间样本足够的标的、
+ * 按历史上涨概率从高到低；点某只标的展开它符合的区间清单与 K 线。与「走势」不同，这里不看当下形态，
+ * 只算这条规则在各标的历次出现后的表现，用来对照哪个标的更适合这条规则。
+ */
+function RuleView() {
+  const [direction, setDirection] = useState<"down" | "up">("down");
+  const [streak, setStreak] = useState<number>(WINDOWS[0]);
+  const [ahead, setAhead] = useState<number>(HORIZONS[0]);
+  /** 上涨比例阈值（百分数）：只保留历史概率 ≥ 它的标的；0 表示不限。 */
+  const [percent, setPercent] = useState<number>(0);
+  /** 是否限定累计幅度；勾上后幅度与容差才生效。 */
+  const [moveOn, setMoveOn] = useState(false);
+  const [move, setMove] = useState<number>(5);
+  const [moveTolerance, setMoveTolerance] = useState<number>(DEFAULT_TOLERANCE);
+  const [result, setResult] = useState<RuleListResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  /** 展开看区间的标的代码；空串表示没有展开。 */
+  const [code, setCode] = useState("");
+  const [detail, setDetail] = useState<RuleDetailResponse | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailFailed, setDetailFailed] = useState(false);
+  /** 图上正在看哪一段区间。 */
+  const [picked, setPicked] = useState(0);
+
+  const run = () => {
+    setLoading(true);
+    setFailed(false);
+    setCode("");
+    setDetail(null);
+    fetch(`/api/analogs/rules?n=${streak}&h=${ahead}&dir=${direction}&p=${percent}${moveOn ? `&m=${move}&mt=${moveTolerance}` : ""}`)
+      .then((res) => (res.ok ? (res.json() as Promise<RuleListResponse>) : Promise.reject(new Error("api"))))
+      .then((body) => {
+        setResult(body);
+        setLoading(false);
+      })
+      .catch(() => {
+        setFailed(true);
+        setLoading(false);
+      });
+  };
+
+  // 展开的区间用「已跑出来那次」的参数（result）去读，避免改了参数栏后与列表口径对不上。
+  useEffect(() => {
+    if (!code || !result) return;
+    const controller = new AbortController();
+    setDetailLoading(true);
+    setDetailFailed(false);
+    const query = `n=${result.streak}&h=${result.horizon}&dir=${result.direction}${result.move !== null ? `&m=${result.move}&mt=${result.moveTolerance}` : ""}`;
+    fetch(`/api/analogs/rule?code=${encodeURIComponent(code)}&${query}`, { signal: controller.signal })
+      .then((res) => (res.ok ? (res.json() as Promise<RuleDetailResponse>) : Promise.reject(new Error("api"))))
+      .then((body) => {
+        setDetail(body);
+        setPicked(0);
+        setDetailLoading(false);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setDetailFailed(true);
+          setDetailLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [code, result]);
+
+  const segments = detail?.chart?.matches ?? [];
+  const active = segments[picked] ?? segments[0] ?? null;
+
+  return (
+    <div className="mt-4">
+      <section className="rounded-card border border-line bg-surface p-4 sm:p-5">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
+          <div className="flex items-center gap-2">
+            <span className="text-[13px] text-ink-3">方向</span>
+            <PillTabs
+              layoutId="rule-direction"
+              size="sm"
+              items={[
+                { key: "down", label: "连跌" },
+                { key: "up", label: "连涨" },
+              ]}
+              active={direction}
+              onSelect={(key) => setDirection(key as "down" | "up")}
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="text-[13px] text-ink-3">连续</span>
+            <PillTabs
+              layoutId="rule-streak"
+              size="sm"
+              items={WINDOWS.map((n) => ({ key: String(n), label: `${n} 日` }))}
+              active={String(streak)}
+              onSelect={(key) => setStreak(Number(key))}
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="text-[13px] text-ink-3">往后看</span>
+            <PillTabs
+              layoutId="rule-horizon"
+              size="sm"
+              items={HORIZONS.map((h) => ({ key: String(h), label: `${h} 日` }))}
+              active={String(ahead)}
+              onSelect={(key) => setAhead(Number(key))}
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <label htmlFor="rule-percent" className="text-[13px] text-ink-3">
+              上涨概率 ≥
+            </label>
+            <div className="relative">
+              <input
+                id="rule-percent"
+                type="number"
+                min={0}
+                max={100}
+                step={5}
+                value={percent}
+                onChange={(event) => setPercent(Math.max(0, Math.min(100, Math.round(Number(event.target.value) || 0))))}
+                className="num h-11 w-[5.5rem] rounded-full border border-line-strong bg-surface py-0 pl-3.5 pr-7 text-[15px] text-ink outline-none transition-colors hover:border-ink-4 focus:border-accent lg:h-8 lg:text-[12.5px]"
+              />
+              <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[12.5px] text-ink-4">%</span>
+            </div>
+            <span className="text-[11.5px] text-ink-4">0 不限</span>
+          </div>
+        </div>
+        <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-3">
+          <label className="flex items-center gap-2 text-[13px] text-ink-3">
+            <input
+              type="checkbox"
+              checked={moveOn}
+              onChange={(event) => setMoveOn(event.target.checked)}
+              className="size-4 accent-[var(--accent)]"
+            />
+            限定累计幅度
+          </label>
+          {moveOn && (
+            <>
+              <div className="flex items-center gap-2">
+                <label htmlFor="rule-move" className="text-[13px] text-ink-3">
+                  累计{direction === "down" ? "跌" : "涨"}幅 ≈
+                </label>
+                <div className="relative">
+                  <input
+                    id="rule-move"
+                    type="number"
+                    min={0}
+                    max={50}
+                    step={1}
+                    value={move}
+                    onChange={(event) => setMove(Math.max(0, Math.min(50, Number(event.target.value) || 0)))}
+                    className="num h-11 w-[6rem] rounded-full border border-line-strong bg-surface py-0 pl-3.5 pr-7 text-[15px] text-ink outline-none transition-colors hover:border-ink-4 focus:border-accent lg:h-8 lg:text-[12.5px]"
+                  />
+                  <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[12.5px] text-ink-4">%</span>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <label htmlFor="rule-move-tol" className="text-[13px] text-ink-3">
+                  幅度容差 ±
+                </label>
+                <div className="relative">
+                  <input
+                    id="rule-move-tol"
+                    type="number"
+                    min={0}
+                    max={MAX_TOLERANCE}
+                    step={0.5}
+                    value={moveTolerance}
+                    onChange={(event) => setMoveTolerance(Math.max(0, Math.min(MAX_TOLERANCE, Number(event.target.value) || 0)))}
+                    className="num h-11 w-[6rem] rounded-full border border-line-strong bg-surface py-0 pl-3.5 pr-14 text-[15px] text-ink outline-none transition-colors hover:border-ink-4 focus:border-accent lg:h-8 lg:text-[12.5px]"
+                  />
+                  <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[12.5px] text-ink-4">个百分点</span>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+        <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
+          <button
+            type="button"
+            disabled={loading}
+            onClick={run}
+            className="inline-flex h-11 items-center rounded-full bg-accent px-5 text-[14px] font-medium text-white outline-none transition-opacity hover:opacity-90 disabled:opacity-50 lg:h-8 lg:text-[12.5px]"
+          >
+            {loading ? "筛选中…" : "开始筛选"}
+          </button>
+          <span className="text-[11.5px] text-ink-4">
+            把「{ruleText(streak, direction, moveOn ? move : null, moveTolerance)}」套进全部标的历史，找出符合区间样本 ≥ {MIN_MATCHES} 段的标的
+            {percent > 0 ? `、且历史上涨概率 ≥ ${percent}%` : ""}，按概率从高到低。
+          </span>
+        </div>
+      </section>
+
+      {failed ? (
+        <Notice kind="error">筛选失败，请稍后重试。</Notice>
+      ) : result ? (
+        <>
+          <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-5">
+            <Stat label="达标标的" value={`${result.count} 只`} />
+            <Stat label="规则" value={ruleText(result.streak, result.direction, result.move, result.moveTolerance)} />
+            <Stat label="往后看" value={`${result.horizon} 日`} />
+            <Stat label="上涨比例" value={result.percent > 0 ? `≥ ${result.percent}%` : "不限"} />
+            <Stat label="样本下限" value={`≥ ${result.minMatches} 段`} />
+          </div>
+          {result.results.length === 0 ? (
+            <Notice>没有标的在这条规则下既满足样本下限、又达到该上涨概率，调低概率阈值或换一组参数（放宽幅度、减少连续天数）再试。</Notice>
+          ) : (
+            <section className="mt-4 rounded-card border border-line bg-surface">
+              <ul className="divide-y divide-line-soft">
+                {result.results.map((hit) => {
+                  const on = hit.code === code;
+                  return (
+                    <li key={hit.code}>
+                      <button
+                        type="button"
+                        aria-pressed={on}
+                        onClick={() => setCode(on ? "" : hit.code)}
+                        className={`flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-bg-sunk/50 ${on ? "bg-accent-soft/30" : ""}`}
+                      >
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-[13.5px] font-medium text-ink">{hit.name}</span>
+                          <span className="num text-[11.5px] text-ink-4">
+                            {hit.code} · {MARKET[hit.market]} {KIND[hit.kind]} · 符合 <span className="num">{hit.matchedCount}</span> 段
+                          </span>
+                        </span>
+                        <span className="num shrink-0 text-[12.5px] text-ink-4">基准 {pct(hit.baseline.upProbability)}</span>
+                        <span className="num w-16 shrink-0 text-right text-[15px] font-bold text-ink">{pct(hit.matched.upProbability)}</span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          )}
+        </>
+      ) : null}
+
+      {code && (
+        <section className="mt-5 rounded-card border border-line bg-surface p-4 sm:p-5">
+          {detailLoading ? (
+            <Notice>正在读取符合区间…</Notice>
+          ) : detailFailed ? (
+            <Notice kind="error">读取区间失败，请稍后重试。</Notice>
+          ) : detail?.result && active ? (
+            <>
+              <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                <h2 className="text-[17px] font-bold text-ink">{detail.instrument.name}</h2>
+                <span className="num text-[12.5px] text-ink-4">{detail.instrument.code}</span>
+                <span className="text-[11.5px] text-ink-4">
+                  {MARKET[detail.instrument.market]} · {KIND[detail.instrument.kind]}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCode("")}
+                  className="ml-auto text-[12px] text-ink-4 transition-colors hover:text-ink"
+                >
+                  收起
+                </button>
+              </div>
+              <p className="well mt-2.5 rounded-card px-4 py-3 text-[12.5px] leading-[1.75] text-ink-3">
+                规则「<span className="num">{ruleText(detail.result.streak, detail.result.direction, detail.result.move, detail.result.moveTolerance)}</span>
+                」在 <span className="num">{detail.result.historyStart}</span> ~ <span className="num">{detail.result.asOf}</span> 的历史里共出现{" "}
+                <span className="num">{detail.result.matchedCount}</span> 段（更长行情里每个满足条件的窗口各算一段）。
+              </p>
+
+              <div className="mt-3 space-y-3">
+                <OutcomeCard label={`符合区间（${detail.result.matchedCount} 段）`} hint={ruleText(detail.result.streak, detail.result.direction, detail.result.move, detail.result.moveTolerance)} outcome={detail.result.matched} />
+                <p className="text-[11.5px] leading-relaxed text-ink-4">
+                  图上按时间从近到远展示 <span className="num">{segments.length}</span> 段彼此不重叠的区间，供对照「规则出现后的走法」；
+                  全历史基准是同一标的每一个能看满 <span className="num">{detail.result.horizon}</span> 个交易日的交易日，不看走势。
+                </p>
+              </div>
+
+              <div className="mt-4 rounded-card border border-line bg-bg-sunk/40">
+                <div className="flex items-baseline justify-between gap-3 px-4 py-3">
+                  <span className="text-[12.5px] text-ink-3">
+                    对照全历史基准 · 后市上涨 <span className="num text-ink-2">{pct(detail.result.baseline.upProbability)}</span>
+                    <span className="text-ink-4">（全部 <span className="num">{detail.result.baseline.count}</span> 个交易日）</span>
+                  </span>
+                </div>
+              </div>
+
+              <div className="mt-4 flex gap-2 overflow-x-auto pb-1">
+                {segments.map((segment, index) => (
+                  <button
+                    key={segment.windowStart}
+                    type="button"
+                    aria-pressed={index === picked}
+                    onClick={() => setPicked(index)}
+                    className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 text-[12.5px] transition-colors ${index === picked ? "border-accent/35 bg-accent-soft text-accent" : "border-line-strong bg-surface text-ink-2 hover:border-ink-4 hover:text-ink"}`}
+                  >
+                    {segment.windowStart.slice(2)}~{segment.windowEnd.slice(2)}
+                    {segment.forward !== null && <span className={`num ${tone(segment.forward)}`}>{signedPct(segment.forward)}</span>}
+                  </button>
+                ))}
+              </div>
+              <div className="mt-2 h-[320px] w-full sm:h-[380px]" role="img" aria-label={`${detail.instrument.name} 规则区间 ${active.windowStart} ~ ${active.windowEnd}`}>
+                <AnalogChart segment={active} />
+              </div>
+              <p className="mt-2 text-[11.5px] leading-relaxed text-ink-4">
+                区间 {active.windowStart} ~ {active.windowEnd}；深色阴影是「规则窗口」，之后一截阴影是窗口之后 {detail.result.horizon} 个交易日
+                {active.forward !== null ? `（${signedPct(active.forward)}）` : ""}；前后留了若干交易日当上下文。
+              </p>
+            </>
+          ) : (
+            <Notice>这只标的历史里没有符合该规则的区间。</Notice>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
+
 /** 回测视图：默认展示每日自动回测的快照与历史轨迹，另留一个可换口径的手动回测入口。 */
 function BacktestView() {
   // 每日自动回测：打开页面就读最近若干天的快照，不必手动触发。
@@ -974,7 +1343,7 @@ function BacktestView() {
 }
 
 export default function AnalogsPage() {
-  const [mode, setMode] = useState<"trend" | "screen" | "backtest">("trend");
+  const [mode, setMode] = useState<"trend" | "screen" | "rule" | "backtest">("trend");
   const [code, setCode] = useState("");
 
   return (
@@ -988,7 +1357,8 @@ export default function AnalogsPage() {
         <p className="mt-2 max-w-[52em] text-[13.5px] leading-[1.8] text-ink-3">
           把某只标的最近 3 / 5 / 7 个交易日的每日涨跌当模板，在它自己的历史里找出每一天涨跌方向一致、涨跌幅也接近（在容差内）的若干区间，
           统计这些区间之后 1 / 3 个交易日的涨跌。同一套口径还能筛选全部达标标的（相似区间样本至少 3 段）、并按日回测这套参数的历史准确率；
-          收盘后每天自动回测一次并留档，打开回测页即可看到轨迹。纯粹从价格数据出发，只是历史样本的统计，不是预测。
+          收盘后每天自动回测一次并留档，打开回测页即可看到轨迹。另有固定规则口径：直接按「连跌 / 连涨 N 日、累计幅度可限定」这类条件
+          扫全部标的的历史，只保留历史上涨概率达标（阈值可设）的标的、按概率排序，看哪只标的更贴合这条规则。纯粹从价格数据出发，只是历史样本的统计，不是预测。
         </p>
       </header>
 
@@ -999,10 +1369,11 @@ export default function AnalogsPage() {
           items={[
             { key: "trend", label: "走势" },
             { key: "screen", label: "筛选" },
+            { key: "rule", label: "规则" },
             { key: "backtest", label: "回测" },
           ]}
           active={mode}
-          onSelect={(key) => setMode(key as "trend" | "screen" | "backtest")}
+          onSelect={(key) => setMode(key as "trend" | "screen" | "rule" | "backtest")}
         />
       </div>
 
@@ -1015,6 +1386,8 @@ export default function AnalogsPage() {
             setMode("trend");
           }}
         />
+      ) : mode === "rule" ? (
+        <RuleView />
       ) : (
         <BacktestView />
       )}

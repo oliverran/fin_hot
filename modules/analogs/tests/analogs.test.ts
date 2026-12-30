@@ -11,7 +11,7 @@ import { buildApp } from "../../../apps/api/src/app.ts";
 import { closeDb, sql } from "@aihot/backend/db";
 import { installModules } from "@aihot/backend/modules";
 import { beijingDate } from "@aihot/contracts/time";
-import { analyze, backtest, MIN_MATCHES, pearson, screen, type Bar } from "../backend/analog.ts";
+import { analyze, backtest, MIN_MATCHES, pearson, ruleResult, ruleScreen, screen, type Bar, type StreakRule } from "../backend/analog.ts";
 import { recentBacktestRuns, saveBacktestRun } from "../backend/backtests.ts";
 import { backfillQuoteBars, coverage, parseQuoteBars, type QuoteBar } from "../backend/quotes.ts";
 import { SELF_FETCHED, type Instrument } from "../universe.ts";
@@ -153,6 +153,73 @@ test("回测：单边上涨的序列里每天入选且全部命中；阈值过�
   assert.equal(backtest(bars, 3, 1, 1.01, TOL).length, 0);
 });
 
+/** 规则：连续 streak 日某方向、可选限定整段累计幅度。幅度容差默认 1 个百分点。 */
+function rule(streak: number, direction: "down" | "up", move: number | null = null, moveTolerance = 1): StreakRule {
+  return { streak, direction, move, moveTolerance };
+}
+
+test("固定规则：统计连续下跌的区间与后市上涨比例，全历史基准按同口径", () => {
+  // 两段温和的 3 连跌（各 1 段窗口）+ 一段陡峭的 4 连跌（跨 2 段窗口）。
+  const closes = [100, 101, 102, 101, 100, 99, 101, 102, 101, 100, 99, 100, 101, 90, 80, 70, 60, 65, 70];
+  const bars: Bar[] = closes.map((close, i) => ({ date: isoDay(i), close }));
+
+  const all = ruleResult(bars, rule(3, "down"), 1, 20);
+  assert.ok(all);
+  // 3 连跌的窗口共 4 段；其中 3 段之后收涨。
+  assert.equal(all.matchedCount, 4);
+  assert.equal(all.matched.up, 3);
+  assert.equal(all.matched.upProbability, 0.75);
+  // 展示段每段都是 3 个交易日，且互不重叠。
+  assert.ok(all.matches.length > 0);
+  for (const match of all.matches) assert.equal(bars.findIndex((bar) => bar.date === match.date) - bars.findIndex((bar) => bar.date === match.start), 3);
+  // 基准：每个能看满 H 日的交易日都算一个样本。
+  assert.equal(all.baseline.count, bars.length - 1);
+});
+
+test("固定规则：限定累计幅度后只保留幅度接近的区间", () => {
+  const closes = [100, 101, 102, 101, 100, 99, 101, 102, 101, 100, 99, 100, 101, 90, 80, 70, 60, 65, 70];
+  const bars: Bar[] = closes.map((close, i) => ({ date: isoDay(i), close }));
+
+  // 不限幅度：4 段全要。
+  assert.equal(ruleResult(bars, rule(3, "down"), 1, 20)!.matchedCount, 4);
+  // 累计跌幅接近 3%（±1 点）：只剩那两段温和的 3 连跌，陡峭的两段（约 -30%）被排除。
+  const near = ruleResult(bars, rule(3, "down", 3, 1), 1, 20);
+  assert.ok(near);
+  assert.equal(near.matchedCount, 2);
+  assert.equal(near.matched.upProbability, 1);
+});
+
+test("固定规则：连涨与连跌对称，单边上涨里连跌没有样本", () => {
+  const bars: Bar[] = Array.from({ length: 12 }, (_, i) => ({ date: isoDay(i), close: 100 + i }));
+  const up = ruleResult(bars, rule(3, "up"), 1, 20);
+  assert.ok(up);
+  // 第 3 个交易日（下标 3）到还看得满 H 日的那天（下标 10）都是 3 连涨的窗口。
+  assert.equal(up.matchedCount, 8);
+  assert.equal(up.matched.upProbability, 1);
+  assert.equal(ruleResult(bars, rule(3, "down"), 1, 20), null);
+});
+
+test("规则筛选：符合区间样本少于 MIN_MATCHES 时不算有效标的", () => {
+  const bars: Bar[] = Array.from({ length: 6 }, (_, i) => ({ date: isoDay(i), close: 100 + i }));
+  // 只有 2 段 3 连涨窗口，达不到下限。
+  assert.equal(ruleScreen(bars, rule(3, "up"), 1, MIN_MATCHES), null);
+  assert.ok(ruleScreen(bars, rule(3, "up"), 1, 2));
+  // 历史不足时不参与筛选。
+  assert.equal(ruleScreen(bars.slice(0, 3), rule(3, "up"), 1, 1), null);
+});
+
+test("规则筛选：按上涨概率阈值只保留达标的标的", () => {
+  // 3 连跌窗口共 4 段、其中 3 段之后收涨，历史上涨概率 0.75。
+  const closes = [100, 101, 102, 101, 100, 99, 101, 102, 101, 100, 99, 100, 101, 90, 80, 70, 60, 65, 70];
+  const bars: Bar[] = closes.map((close, i) => ({ date: isoDay(i), close }));
+
+  // 不设阈值或正好等于概率：保留。
+  assert.ok(ruleScreen(bars, rule(3, "down"), 1, MIN_MATCHES));
+  assert.ok(ruleScreen(bars, rule(3, "down"), 1, MIN_MATCHES, 0.75));
+  // 阈值高于该标的的历史概率：剔除。
+  assert.equal(ruleScreen(bars, rule(3, "down"), 1, MIN_MATCHES, 0.8), null);
+});
+
 test("每日快照：写入后按运行日读回，同一天重跑只覆盖那一行", async () => {
   const params = { window: 3, horizon: 1, percent: 80, tolPercent: 1 };
   const summary = { instruments: 12, start: isoDay(0), end: isoDay(29), days: 10, picks: 30, hits: 24, rate: 0.8, meanForward: 0.01, matchedRate: 0.85, baseline: 0.52 };
@@ -278,6 +345,35 @@ test("接口：公开读得到，参数不合法回 400，后台未登录回 401
   assert.equal((await app.inject({ method: "GET", url: "/api/analogs/screen?n=3&h=1&p=120" })).statusCode, 400);
   assert.equal((await app.inject({ method: "GET", url: "/api/analogs/screen?n=4&h=1&p=80" })).statusCode, 400);
   assert.equal((await app.inject({ method: "GET", url: "/api/analogs/backtest?n=3&h=2&p=80" })).statusCode, 400);
+
+  // 固定规则：列表公开读得到、带缓存头；单只标的的明细可读；参数不合法回 400。
+  const rules = await app.inject({ method: "GET", url: "/api/analogs/rules?n=3&h=1&dir=down" });
+  assert.equal(rules.statusCode, 200);
+  assert.equal(rules.headers["cache-control"], "public, max-age=300, s-maxage=300, must-revalidate");
+  const rulesBody = rules.json() as { streak: number; direction: string; horizon: number; percent: number; minMatches: number; results: Array<{ matched: { upProbability: number } }> };
+  assert.equal(rulesBody.streak, 3);
+  assert.equal(rulesBody.direction, "down");
+  assert.equal(rulesBody.percent, 0);
+  assert.equal(rulesBody.minMatches, MIN_MATCHES);
+  assert.ok(Array.isArray(rulesBody.results));
+
+  // 带上上涨概率阈值：只保留达标的标的，响应回显阈值。
+  const filtered = await app.inject({ method: "GET", url: "/api/analogs/rules?n=3&h=1&dir=down&p=80" });
+  assert.equal(filtered.statusCode, 200);
+  const filteredBody = filtered.json() as typeof rulesBody;
+  assert.equal(filteredBody.percent, 80);
+  for (const hit of filteredBody.results) assert.ok(hit.matched.upProbability >= 0.8);
+
+  const one = await app.inject({ method: "GET", url: "/api/analogs/rule?code=AAPL&n=3&h=1&dir=up&m=5&mt=1" });
+  assert.equal(one.statusCode, 200);
+  assert.equal((one.json() as { instrument: { code: string } }).instrument.code, "AAPL");
+
+  assert.equal((await app.inject({ method: "GET", url: "/api/analogs/rules?n=4&h=1" })).statusCode, 400);
+  assert.equal((await app.inject({ method: "GET", url: "/api/analogs/rules?n=3&h=1&dir=sideways" })).statusCode, 400);
+  assert.equal((await app.inject({ method: "GET", url: "/api/analogs/rules?n=3&h=1&m=999" })).statusCode, 400);
+  assert.equal((await app.inject({ method: "GET", url: "/api/analogs/rules?n=3&h=1&p=101" })).statusCode, 400);
+  assert.equal((await app.inject({ method: "GET", url: "/api/analogs/rule?code=ZZZZ&n=3&h=1" })).statusCode, 400);
+  assert.equal((await app.inject({ method: "GET", url: "/api/analogs/rule?code=AAPL&n=3&h=2" })).statusCode, 400);
 
   // 每日自动回测的最新快照与历史轨迹：公开读得到。
   const runs = await app.inject({ method: "GET", url: "/api/analogs/backtests" });

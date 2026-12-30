@@ -4,6 +4,8 @@
 // 「走势」= 每日相对前一交易日的涨跌（方向 + 幅度）：方向必须逐日一一对应，幅度可以差一点点但不能太多；
 // 不是整段形状相近。展示用的区间再按每日涨跌幅的相似度（皮尔逊相关系数）从高到低挑前若干段，
 // 两两至少间隔 window+horizon 个交易日，避免同一段行情重复计数。
+// 另有固定规则口径：不比对当前形态，直接把「连续 streak 日同向（连跌 / 连涨）、整段累计幅度可限定」这套条件
+// 套进全部历史，统计符合区间其后 H 日的收涨比例（见 ruleResult / ruleScreen / ruleChartSegments）。
 // 纯数学：只用收盘价，不涉及模型、新闻或基本面。结果只是历史样本的描述性统计，不是对未来涨跌的预测。
 // chartSegments 另外把每个区间（含前后文）的日线切片出来，供页面画 K 线。
 
@@ -360,4 +362,173 @@ export function chartSegments(bars: readonly Bar[], result: AnalogResult, contex
   });
 
   return { current, matches };
+}
+
+/** 一条固定规则：连续 streak 个交易日同向，可选要求整段累计幅度接近 move（百分点）。 */
+export interface StreakRule {
+  /** 连续交易日数。 */
+  streak: number;
+  /** 方向：down 连跌、up 连涨。 */
+  direction: "down" | "up";
+  /** 目标累计幅度（百分点，正数）；null 表示不限幅度。连跌对应 -move%，连涨对应 +move%。 */
+  move: number | null;
+  /** 幅度容差（百分点）；move 为 null 时不生效。 */
+  moveTolerance: number;
+}
+
+/** 一段符合固定规则的区间。 */
+export interface RuleMatch {
+  /** 区间最后一个交易日，也是「从这一天起往后看 H 日」的起点。 */
+  date: string;
+  /** 区间第一个交易日。 */
+  start: string;
+  /** 整段累计涨跌幅（小数，带符号）。 */
+  change: number;
+  /** 区间之后 H 个交易日的累计涨跌幅（小数）。 */
+  forward: number;
+}
+
+/** 一条固定规则在一只标的上的历史统计。 */
+export interface RuleResult {
+  streak: number;
+  direction: "down" | "up";
+  move: number | null;
+  moveTolerance: number;
+  horizon: number;
+  /** 可回溯历史的最后一天。 */
+  asOf: string;
+  /** 可回溯历史的第一天。 */
+  historyStart: string;
+  /** 历史交易日数。 */
+  historyDays: number;
+  /** 符合规则的区间总数（matched 的样本量）。 */
+  matchedCount: number;
+  /** 展示 / 画图用的区间，从近到远取不重叠的前 top 段。 */
+  matches: RuleMatch[];
+  /** 全部符合区间的后续表现。 */
+  matched: Outcome;
+  /** 全历史无条件的后续表现（同一 H 日口径）。 */
+  baseline: Outcome;
+}
+
+/**
+ * 固定规则：把「连续 streak 个交易日同向（连跌 / 连涨）、且整段累计幅度接近 move（在容差内，可关）」套到一只
+ * 标的的全部历史上，统计每个符合区间之后 H 个交易日收涨的比例，并与全历史同口径的无条件基准对照。
+ * 与 analyze 同口径：区间之后必须还能看满 H 日，展示段按时间从近到远挑、彼此至少间隔 streak + horizon；
+ * 一个符合的区间都没有时返回 null。滑窗口径下，一段更长的同向行情里每个满足条件的窗口都各算一段。
+ */
+export function ruleResult(bars: readonly Bar[], rule: StreakRule, horizon: number, top: number): RuleResult | null {
+  const m = bars.length;
+  const last = m - 1;
+  // 至少要放得下一个区间，之后还要能看满 H 日。
+  if (m < rule.streak + horizon + 1) return null;
+  const closes = bars.map((bar) => bar.close);
+  const target = rule.move === null ? null : ((rule.direction === "down" ? -1 : 1) * rule.move) / 100;
+  const tol = rule.moveTolerance / 100;
+  const found: Array<{ at: number; match: RuleMatch }> = [];
+  for (let s = rule.streak; s + horizon <= last; s++) {
+    const start = s - rule.streak;
+    // 连续 streak 个交易日必须都同向。
+    let streakOk = true;
+    for (let i = start + 1; i <= s; i++) {
+      const diff = closes[i]! - closes[i - 1]!;
+      if (rule.direction === "down" ? !(diff < 0) : !(diff > 0)) { streakOk = false; break; }
+    }
+    if (!streakOk) continue;
+    const change = closes[s]! / closes[start]! - 1;
+    // 设了幅度就要求整段涨跌幅接近目标（在容差内）。
+    if (target !== null && Math.abs(change - target) > tol) continue;
+    found.push({ at: s, match: { date: bars[s]!.date, start: bars[start]!.date, change, forward: closes[s + horizon]! / closes[s]! - 1 } });
+  }
+  if (!found.length) return null;
+
+  // 展示段从最近往早挑，彼此至少隔开 streak + horizon，避免同一段行情重复展示。
+  const gap = rule.streak + horizon;
+  const picked: Array<{ at: number; match: RuleMatch }> = [];
+  for (let i = found.length - 1; i >= 0 && picked.length < top; i--) {
+    const candidate = found[i]!;
+    if (picked.every((other) => Math.abs(other.at - candidate.at) >= gap)) picked.push(candidate);
+  }
+
+  // 全历史无条件基准：每个能看满 H 日的交易日都是一个样本。
+  const baselineForward: number[] = [];
+  for (let s = 0; s + horizon <= last; s++) baselineForward.push(closes[s + horizon]! / closes[s]! - 1);
+
+  const matched = summarize(found.map((entry) => entry.match.forward));
+  const baseline = summarize(baselineForward);
+  if (!matched || !baseline) return null;
+
+  return {
+    streak: rule.streak,
+    direction: rule.direction,
+    move: rule.move,
+    moveTolerance: rule.moveTolerance,
+    horizon,
+    asOf: bars[last]!.date,
+    historyStart: bars[0]!.date,
+    historyDays: m,
+    matchedCount: found.length,
+    matches: picked.map((entry) => entry.match),
+    matched,
+    baseline,
+  };
+}
+
+/** 筛选合格的一只标的：规则口径下符合区间的统计。 */
+export interface RuleScreen {
+  asOf: string;
+  /** 符合规则的区间数（matched 的样本量）。 */
+  matchedCount: number;
+  matched: Outcome;
+  baseline: Outcome;
+}
+
+/**
+ * 规则筛选：符合规则的区间样本不少于 minMatches（样本太少的比例不可外推）、且后市上涨比例 ≥ threshold
+ * （小数，0..1，缺省 0 表示不筛）才算有效标的，否则返回 null。与 ruleResult 同一套口径，只是不挑展示段。
+ */
+export function ruleScreen(bars: readonly Bar[], rule: StreakRule, horizon: number, minMatches: number, threshold = 0): RuleScreen | null {
+  const result = ruleResult(bars, rule, horizon, 0);
+  if (!result || result.matchedCount < minMatches || result.matched.upProbability < threshold) return null;
+  return { asOf: result.asOf, matchedCount: result.matchedCount, matched: result.matched, baseline: result.baseline };
+}
+
+/** 规则命中的各历史区间的日线切片，与 result.matches 同序。 */
+export interface RuleChart {
+  matches: ChartSegment[];
+}
+
+/**
+ * 把规则命中的每个历史区间的日线切片出来给页面画蜡烛图：窗口前后各留 context 个交易日当上下文，
+ * 历史区间一直画到之后 H 日再往后 context 个交易日。与 chartSegments 的历史段同一口径。
+ */
+export function ruleChartSegments(bars: readonly Bar[], result: RuleResult, context: number): RuleChart {
+  const at = new Map(bars.map((bar, i) => [bar.date, i]));
+  const lastIndex = bars.length - 1;
+  const copy = (bar: Bar): ChartBar => ({
+    date: bar.date,
+    close: bar.close,
+    open: bar.open ?? bar.close,
+    high: bar.high ?? bar.close,
+    low: bar.low ?? bar.close,
+  });
+  const slice = (from: number, to: number): ChartBar[] =>
+    bars.slice(Math.max(0, from), Math.min(lastIndex, to) + 1).map(copy);
+
+  const matches = result.matches.map((match): ChartSegment => {
+    const start = at.get(match.start) ?? 0;
+    const end = at.get(match.date) ?? start;
+    const forwardIndex = end + result.horizon;
+    return {
+      label: match.date,
+      windowStart: match.start,
+      windowEnd: match.date,
+      forwardEnd: forwardIndex <= lastIndex ? bars[forwardIndex]!.date : null,
+      forward: match.forward,
+      correlation: null,
+      bars: slice(start - context, Math.min(lastIndex, forwardIndex + context)),
+    };
+  });
+
+  return { matches };
 }

@@ -3,9 +3,11 @@
 //    给出后续 H 日上涨概率，并附上每个区间的日线切片供页面画 K 线；GET /api/analogs/instruments 列出可分析的标的。
 //    GET /api/analogs/screen 用同一套口径筛出全部合格标的；GET /api/analogs/backtest 逐日滚动回测筛选参数的历史准确率；
 //    GET /api/analogs/backtests 读每日自动回测留下的快照（见第 3 条）。
-// 2) 后台：GET /api/admin/analogs 看自抓日线（美股个股与部分 A 股宽基）的覆盖；
+// 2) 固定规则口径：GET /api/analogs/rules 用一套固定规则（连续 N 日同向、累计幅度可限定）筛出全部标的、
+//    按历史上涨概率从高到低排序（可用 p 只保留上涨比例达阈值的标的）；GET /api/analogs/rule 看单只标的的符合区间与 K 线切片。
+// 3) 后台：GET /api/admin/analogs 看自抓日线（美股个股与部分 A 股宽基）的覆盖；
 //    POST /api/admin/analogs/refresh 手动刷新。
-// 3) 排程：美股收盘后（北京时间次日清晨）抓一次自抓标的的日线；日线刷新后再按页面默认口径自动回测一次，
+// 4) 排程：美股收盘后（北京时间次日清晨）抓一次自抓标的的日线；日线刷新后再按页面默认口径自动回测一次，
 //    把汇总写进 analogs_backtests，读者打开回测页直接看到最近结果与历史轨迹。
 // 纯数学，不调用任何模型。
 import type { FastifyInstance } from "fastify";
@@ -13,7 +15,7 @@ import { defineServerModule } from "@aihot/backend/modules";
 import { adminHandler } from "@aihot/api/routes/admin-auth";
 import { instruments, type Instrument } from "./universe.ts";
 import { loadSeries, loadCloses, type Bar } from "./backend/series.ts";
-import { analyze, backtest, baselineUpRate, chartSegments, screen, MIN_MATCHES, type Screen } from "./backend/analog.ts";
+import { analyze, backtest, baselineUpRate, chartSegments, ruleChartSegments, ruleResult, ruleScreen, screen, MIN_MATCHES, type RuleScreen, type Screen, type StreakRule } from "./backend/analog.ts";
 import { recentBacktestRuns, saveBacktestRun, type BacktestSummary } from "./backend/backtests.ts";
 import { coverage, refreshAll } from "./backend/quotes.ts";
 
@@ -25,6 +27,10 @@ const MAX_TOP = 100;
 /** 每日涨跌幅容差（绝对值，百分点）：两段走势的每一天允许差这么多，最多不超过 20 个百分点。默认 1。 */
 const DEFAULT_TOLERANCE = 1;
 const MAX_TOLERANCE = 20;
+/** 固定规则的累计幅度（百分点）：目标幅度上限，以及幅度容差的默认值与上限。 */
+const MAX_MOVE = 50;
+const DEFAULT_MOVE_TOLERANCE = 1;
+const MAX_MOVE_TOLERANCE = 20;
 /** 画 K 线时在区间前后各留多少个交易日当上下文。 */
 const CHART_CONTEXT = 40;
 /** 每日自动回测的口径：页面默认值（观察 3 日、往后看 1 日、上涨比例 ≥ 80%、涨跌幅容差 ±1 点）。 */
@@ -84,6 +90,40 @@ function readQuery(query: { n?: string; h?: string; p?: string; t?: string }): P
   if (!Number.isFinite(percent) || percent < 0 || percent > 100) return null;
   if (tolPercent === null) return null;
   return { window, horizon, threshold: percent / 100, percent, tolerance: tolPercent / 100, tolPercent };
+}
+
+/** 固定规则的参数：连续天数 / 方向 / 目标幅度（可空）/ 幅度容差 / 往后看天数 / 上涨比例阈值；不合法时返回 null。 */
+interface RuleParams extends StreakRule {
+  horizon: number;
+  /** 上涨比例阈值的小数形式（0..1），算法用；缺省 0 表示不筛。 */
+  threshold: number;
+  /** 阈值的百分数形式（0..100），展示用。 */
+  percent: number;
+}
+
+/**
+ * 读固定规则的查询参数：n 连续天数、h 往后看天数、dir 方向（down 连跌 / up 连涨，缺省连跌）、
+ * m 目标累计幅度（百分点，缺省或不填表示不限）、mt 幅度容差（百分点，缺省 1）、
+ * p 上涨比例阈值（百分数，缺省 0 表示不筛）。窗口与观察天数沿用模板口径的可选值；任一项不合法回 null。
+ */
+function readRuleQuery(query: { n?: string; h?: string; dir?: string; m?: string; mt?: string; p?: string }): RuleParams | null {
+  const streak = Math.floor(Number(query.n));
+  const horizon = Math.floor(Number(query.h));
+  if (!(WINDOWS as readonly number[]).includes(streak)) return null;
+  if (!(HORIZONS as readonly number[]).includes(horizon)) return null;
+  const direction = query.dir ?? "down";
+  if (direction !== "down" && direction !== "up") return null;
+  let move: number | null = null;
+  if (query.m !== undefined && query.m !== "") {
+    const parsed = Number(query.m);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > MAX_MOVE) return null;
+    move = parsed;
+  }
+  const moveTolerance = query.mt === undefined || query.mt === "" ? DEFAULT_MOVE_TOLERANCE : Number(query.mt);
+  if (!Number.isFinite(moveTolerance) || moveTolerance < 0 || moveTolerance > MAX_MOVE_TOLERANCE) return null;
+  const percent = query.p === undefined || query.p === "" ? 0 : Number(query.p);
+  if (!Number.isFinite(percent) || percent < 0 || percent > 100) return null;
+  return { streak, direction, move, moveTolerance, horizon, threshold: percent / 100, percent };
 }
 
 /** 回测结果：有信号标的的逐日明细 + 汇总；汇总字段与 /api/analogs/backtest 的响应一致。 */
@@ -182,6 +222,43 @@ export default defineServerModule({
       }
       results.sort((a, b) => b.matched.upProbability - a.matched.upProbability || b.matchedCount - a.matchedCount);
       return reply.header("Cache-Control", CACHE_CONTROL).send({ window: params.window, horizon: params.horizon, percent: params.percent, tolerance: params.tolPercent, minMatches: MIN_MATCHES, count: results.length, results });
+    });
+    // 固定规则筛选：把「连续 N 日同向（累计幅度可限定）」套进全部标的历史，列出符合区间样本足够、且上涨比例达阈值的标的、按历史上涨概率从高到低。
+    app.get("/api/analogs/rules", async (req, reply) => {
+      const params = readRuleQuery(req.query as { n?: string; h?: string; dir?: string; m?: string; mt?: string; p?: string });
+      if (!params) return reply.code(400).send({ error: "Unsupported parameters" });
+      const list = await instruments();
+      const map = await allCloses();
+      const rule: StreakRule = { streak: params.streak, direction: params.direction, move: params.move, moveTolerance: params.moveTolerance };
+      const results: Array<ReturnType<typeof publicInstrument> & RuleScreen> = [];
+      for (const item of list) {
+        const bars = map.get(item.code);
+        if (!bars || bars.length === 0) continue;
+        const hit = ruleScreen(bars, rule, params.horizon, MIN_MATCHES, params.threshold);
+        if (hit) results.push({ ...publicInstrument(item), ...hit });
+      }
+      results.sort((a, b) => b.matched.upProbability - a.matched.upProbability || b.matchedCount - a.matchedCount);
+      return reply.header("Cache-Control", CACHE_CONTROL).send({
+        streak: params.streak, direction: params.direction, move: params.move, moveTolerance: params.moveTolerance,
+        horizon: params.horizon, percent: params.percent, minMatches: MIN_MATCHES, count: results.length, results,
+      });
+    });
+    // 固定规则单只标的：列出全部符合区间与其后 H 日表现，并附各区间日线切片供页面画 K 线。
+    app.get("/api/analogs/rule", async (req, reply) => {
+      const query = req.query as { code?: string; n?: string; h?: string; dir?: string; m?: string; mt?: string; p?: string; top?: string };
+      const instrument = (await instruments()).find((item) => item.code === (query.code ?? ""));
+      if (!instrument) return reply.code(400).send({ error: "Unknown instrument" });
+      const params = readRuleQuery(query);
+      if (!params) return reply.code(400).send({ error: "Unsupported parameters" });
+      const top = Math.floor(Number(query.top ?? DEFAULT_TOP));
+      const topN = Number.isFinite(top) ? Math.min(Math.max(1, top), MAX_TOP) : DEFAULT_TOP;
+      const rule: StreakRule = { streak: params.streak, direction: params.direction, move: params.move, moveTolerance: params.moveTolerance };
+      const bars = await loadSeries(instrument);
+      const result = ruleResult(bars, rule, params.horizon, topN);
+      const chart = result ? ruleChartSegments(bars, result, CHART_CONTEXT) : null;
+      return reply.header("Cache-Control", CACHE_CONTROL).send({
+        instrument: publicInstrument(instrument), moveTolerance: params.moveTolerance, result, chart,
+      });
     });
     // 回测：对历史上每个交易日，用当天的历史筛出合格标的，再看它们之后 H 日是否收涨；按日汇总准确率。
     app.get("/api/analogs/backtest", async (req, reply) => {
