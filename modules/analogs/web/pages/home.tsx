@@ -27,6 +27,15 @@ const MAX_TOLERANCE = 20;
 const MIN_MATCHES = 3;
 /** 回测结果按日展示时最多渲染多少行（完整结果仍在汇总里）。 */
 const BACKTEST_ROWS = 200;
+/** 规则结果默认先列多少条，其余折在「显示全部」后面。 */
+const RULE_PREVIEW = 20;
+/** 「规则」页的示例规则，一键套用，降低首次上手的门槛。 */
+const RULE_PRESETS: Array<{ label: string; direction: "down" | "up"; streak: number; move: number | null }> = [
+  { label: "连跌 3 日", direction: "down", streak: 3, move: null },
+  { label: "连涨 3 日", direction: "up", streak: 3, move: null },
+  { label: "连跌 5 日、累计跌幅 ≈ 5%", direction: "down", streak: 5, move: 5 },
+  { label: "连涨 7 日", direction: "up", streak: 7, move: null },
+];
 
 interface Instrument { code: string; name: string; market: "cn" | "us"; kind: "index" | "stock" }
 
@@ -86,6 +95,13 @@ interface RuleHit extends Instrument {
   baseline: Outcome;
 }
 
+/** 一组成交样本的参照：样本数，以及「符合后上涨概率」与「无条件基准」的中位数（小数，0..1）。 */
+interface RuleReference {
+  count: number;
+  upProbability: number;
+  baseline: number;
+}
+
 interface RuleListResponse {
   streak: number;
   direction: "down" | "up";
@@ -96,6 +112,8 @@ interface RuleListResponse {
   /** 上涨比例阈值（百分数，0..100）；0 表示不筛。 */
   percent: number;
   minMatches: number;
+  /** 样本下限达标、尚未按阈值筛过的标的的参照；一只都没有时为 null。 */
+  reference: RuleReference | null;
   count: number;
   results: RuleHit[];
 }
@@ -201,6 +219,11 @@ function signedPct(value: number, digits = 2): string {
 /** 涨用红（热）、跌用绿，与站内行情口径一致。 */
 function tone(value: number): string {
   return value > 0 ? "text-hot" : value < 0 ? "text-ok" : "text-ink-2";
+}
+
+/** 相对基准的超额，单位是百分点（符合后上涨概率 − 无条件基准），带符号。 */
+function excessText(value: number, digits = 1): string {
+  return `${value >= 0 ? "+" : ""}${(value * 100).toFixed(digits)} 点`;
 }
 
 /** 比例的 95% Wilson 置信区间（小数）：小样本下比正态近似可靠，样本越多区间越窄。n ≤ 0 时退化为 [0, 0]。 */
@@ -839,9 +862,10 @@ function ruleText(streak: number, direction: "down" | "up", move: number | null,
 }
 
 /**
- * 规则视图：把「连续 N 日同向、累计幅度可限定」这套固定规则套进全部标的历史，列出符合区间样本足够的标的、
- * 按历史上涨概率从高到低；点某只标的展开它符合的区间清单与 K 线。与「走势」不同，这里不看当下形态，
- * 只算这条规则在各标的历次出现后的表现，用来对照哪个标的更适合这条规则。
+ * 规则视图：把「连续 N 日同向、累计幅度可限定」这套固定规则套进全部标的历史，列出符合区间样本足够的标的，
+ * 默认按「符合后上涨概率 − 无条件基准」的超额从高到低——超额为正，说明这条规则出现后比该标的的常态更容易上涨。
+ * 参数一改就自动重跑（进本页也会先跑一次），不用再点按钮；点某只标的展开它符合的区间清单与 K 线。
+ * 与「走势」不同，这里不看当下形态，只算这条规则在各标的历次出现后的表现，用来对照哪个标的更适合这条规则。
  */
 function RuleView() {
   const [direction, setDirection] = useState<"down" | "up">("down");
@@ -854,8 +878,14 @@ function RuleView() {
   const [move, setMove] = useState<number>(5);
   const [moveTolerance, setMoveTolerance] = useState<number>(DEFAULT_TOLERANCE);
   const [result, setResult] = useState<RuleListResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
+  /** 结果列表按哪一列从高到低排；默认「相对基准」，与后端口径一致。 */
+  const [sort, setSort] = useState<"excess" | "probability">("excess");
+  /** 是否展开「显示全部」。 */
+  const [showAll, setShowAll] = useState(false);
+  /** 失败后手动重试用：变一下就重新触发下面那次自动筛选。 */
+  const [tick, setTick] = useState(0);
   /** 展开看区间的标的代码；空串表示没有展开。 */
   const [code, setCode] = useState("");
   const [detail, setDetail] = useState<RuleDetailResponse | null>(null);
@@ -864,22 +894,32 @@ function RuleView() {
   /** 图上正在看哪一段区间。 */
   const [picked, setPicked] = useState(0);
 
-  const run = () => {
-    setLoading(true);
-    setFailed(false);
-    setCode("");
-    setDetail(null);
-    fetch(`/api/analogs/rules?n=${streak}&h=${ahead}&dir=${direction}&p=${percent}${moveOn ? `&m=${move}&mt=${moveTolerance}` : ""}`)
-      .then((res) => (res.ok ? (res.json() as Promise<RuleListResponse>) : Promise.reject(new Error("api"))))
-      .then((body) => {
-        setResult(body);
-        setLoading(false);
-      })
-      .catch(() => {
-        setFailed(true);
-        setLoading(false);
-      });
-  };
+  // 参数一变就自动重跑（含进本页的第一次），省掉「必须先点一下」的门槛；连点参数时只留最后一次。
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      setLoading(true);
+      setFailed(false);
+      setShowAll(false);
+      const query = `n=${streak}&h=${ahead}&dir=${direction}&p=${percent}${moveOn ? `&m=${move}&mt=${moveTolerance}` : ""}`;
+      fetch(`/api/analogs/rules?${query}`, { signal: controller.signal })
+        .then((res) => (res.ok ? (res.json() as Promise<RuleListResponse>) : Promise.reject(new Error("api"))))
+        .then((body) => {
+          setResult(body);
+          setSort("excess");
+          setLoading(false);
+        })
+        .catch(() => {
+          if (controller.signal.aborted) return;
+          setFailed(true);
+          setLoading(false);
+        });
+    }, 250);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [direction, streak, ahead, percent, moveOn, move, moveTolerance, tick]);
 
   // 展开的区间用「已跑出来那次」的参数（result）去读，避免改了参数栏后与列表口径对不上。
   useEffect(() => {
@@ -907,10 +947,61 @@ function RuleView() {
   const segments = detail?.chart?.matches ?? [];
   const active = segments[picked] ?? segments[0] ?? null;
 
+  /** 这条规则下样本达标标的的参照：用来看「胜率多少算高」，也是阈值设多少才不会一只不剩。 */
+  const reference = result?.reference ?? null;
+  /** 相对基准的超额（百分点）：符合后上涨概率 − 无条件基准。 */
+  const excess = (hit: RuleHit) => hit.matched.upProbability - hit.baseline.upProbability;
+  const rows = [...(result?.results ?? [])].sort((a, b) =>
+    sort === "probability"
+      ? b.matched.upProbability - a.matched.upProbability || b.matchedCount - a.matchedCount
+      : excess(b) - excess(a) || b.matched.upProbability - a.matched.upProbability || b.matchedCount - a.matchedCount,
+  );
+  const preview = showAll ? rows : rows.slice(0, RULE_PREVIEW);
+  const ruleLabel = ruleText(streak, direction, moveOn ? move : null, moveTolerance);
+
   return (
     <div className="mt-4">
       <section className="rounded-card border border-line bg-surface p-4 sm:p-5">
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
+        <div className="well rounded-card px-4 py-3">
+          <p className="text-[13px] font-semibold text-ink-2">怎么用</p>
+          <ol className="mt-1.5 grid gap-1 text-[12.5px] leading-[1.7] text-ink-3 sm:grid-cols-3 sm:gap-4">
+            <li>
+              <span className="num text-ink-4">1 </span>选一条规则：连续几日同向，可再加累计幅度。
+            </li>
+            <li>
+              <span className="num text-ink-4">2 </span>看哪些标的历史上符合它，并挑「相对基准」为正的——出现这条规则后，比不看走势的常态更容易上涨。
+            </li>
+            <li>
+              <span className="num text-ink-4">3 </span>点开某只标的，看它历次符合的区间和之后的走法。
+            </li>
+          </ol>
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+            <span className="text-[11.5px] text-ink-4">示例规则</span>
+            {RULE_PRESETS.map((preset) => {
+              const on = preset.direction === direction && preset.streak === streak && (preset.move !== null) === moveOn && (preset.move === null || preset.move === move);
+              return (
+                <button
+                  key={preset.label}
+                  type="button"
+                  aria-pressed={on}
+                  onClick={() => {
+                    setDirection(preset.direction);
+                    setStreak(preset.streak);
+                    setMoveOn(preset.move !== null);
+                    if (preset.move !== null) {
+                      setMove(preset.move);
+                      setMoveTolerance(DEFAULT_TOLERANCE);
+                    }
+                  }}
+                  className={`inline-flex h-8 items-center rounded-full border px-3 text-[12px] transition-colors ${on ? "border-accent/35 bg-accent-soft text-accent" : "border-line-strong bg-surface text-ink-2 hover:border-ink-4 hover:text-ink"}`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-3">
           <div className="flex items-center gap-2">
             <span className="text-[13px] text-ink-3">方向</span>
             <PillTabs
@@ -964,6 +1055,12 @@ function RuleView() {
             <span className="text-[11.5px] text-ink-4">0 不限</span>
           </div>
         </div>
+        {reference && (
+          <p className="mt-2 text-[11.5px] leading-relaxed text-ink-4">
+            这条规则下样本达标的标的，符合后上涨概率中位约 <span className="num text-ink-3">{pct(reference.upProbability)}</span>
+            、各自的无条件基准中位约 <span className="num text-ink-3">{pct(reference.baseline)}</span>；阈值设得太高会一只都不剩。
+          </p>
+        )}
         <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-3">
           <label className="flex items-center gap-2 text-[13px] text-ink-3">
             <input
@@ -1015,40 +1112,65 @@ function RuleView() {
             </>
           )}
         </div>
-        <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
-          <button
-            type="button"
-            disabled={loading}
-            onClick={run}
-            className="inline-flex h-11 items-center rounded-full bg-accent px-5 text-[14px] font-medium text-white outline-none transition-opacity hover:opacity-90 disabled:opacity-50 lg:h-8 lg:text-[12.5px]"
-          >
-            {loading ? "筛选中…" : "开始筛选"}
-          </button>
-          <span className="text-[11.5px] text-ink-4">
-            把「{ruleText(streak, direction, moveOn ? move : null, moveTolerance)}」套进全部标的历史，找出符合区间样本 ≥ {MIN_MATCHES} 段的标的
-            {percent > 0 ? `、且历史上涨概率 ≥ ${percent}%` : ""}，按概率从高到低。
-          </span>
-        </div>
+        <p className="mt-3 text-[11.5px] leading-relaxed text-ink-4">
+          {loading
+            ? "筛选中…"
+            : `把「${ruleLabel}」套进全部标的历史，找出符合区间样本 ≥ ${MIN_MATCHES} 段的标的${percent > 0 ? `、且符合后上涨概率 ≥ ${percent}%` : ""}，按「相对基准」从高到低。`}
+        </p>
       </section>
 
       {failed ? (
-        <Notice kind="error">筛选失败，请稍后重试。</Notice>
+        <Notice kind="error">
+          筛选失败，请稍后重试。
+          <button type="button" onClick={() => setTick((value) => value + 1)} className="ml-2 underline transition-opacity hover:opacity-80">
+            重试
+          </button>
+        </Notice>
       ) : result ? (
         <>
           <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-5">
             <Stat label="达标标的" value={`${result.count} 只`} />
             <Stat label="规则" value={ruleText(result.streak, result.direction, result.move, result.moveTolerance)} />
             <Stat label="往后看" value={`${result.horizon} 日`} />
-            <Stat label="上涨比例" value={result.percent > 0 ? `≥ ${result.percent}%` : "不限"} />
-            <Stat label="样本下限" value={`≥ ${result.minMatches} 段`} />
+            <Stat label="上涨概率阈值" value={result.percent > 0 ? `≥ ${result.percent}%` : "不限"} />
+            <Stat
+              label="样本达标标的中位胜率"
+              value={reference ? pct(reference.upProbability) : "—"}
+              hint={reference ? `无条件基准中位 ${pct(reference.baseline)}` : undefined}
+            />
           </div>
-          {result.results.length === 0 ? (
-            <Notice>没有标的在这条规则下既满足样本下限、又达到该上涨概率，调低概率阈值或换一组参数（放宽幅度、减少连续天数）再试。</Notice>
+          {rows.length === 0 ? (
+            <Notice>
+              没有标的达到「符合后上涨概率 ≥ {result.percent}%」。
+              {reference
+                ? `这条规则下样本达标的标的，中位胜率约 ${pct(reference.upProbability)}、无条件基准中位约 ${pct(reference.baseline)}——把阈值调到 ${Math.floor(reference.upProbability * 100)}% 附近再看，或换一组参数（放宽幅度、减少连续天数）。`
+                : "换一组参数（放宽幅度、减少连续天数）再试。"}
+            </Notice>
           ) : (
-            <section className="mt-4 rounded-card border border-line bg-surface">
+            <section className="mt-4 overflow-hidden rounded-card border border-line bg-surface">
+              <div className="flex items-center gap-3 border-b border-line-soft bg-bg-sunk/40 px-4 py-2">
+                <span className="min-w-0 flex-1 text-[11.5px] text-ink-4">标的 · 符合区间 · 无条件基准</span>
+                <button
+                  type="button"
+                  onClick={() => setSort("probability")}
+                  title="历史上这条规则出现的区间里，之后观察期内收涨的比例。"
+                  className={`w-[5.25rem] shrink-0 text-right text-[11.5px] transition-colors hover:text-ink-2 ${sort === "probability" ? "text-ink-2" : "text-ink-4"}`}
+                >
+                  符合后上涨概率{sort === "probability" ? " ↓" : ""}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSort("excess")}
+                  title="符合后上涨概率 − 无条件基准，单位是百分点；正数表示出现这条规则后，比不看走势的常态更容易上涨。"
+                  className={`w-[4.5rem] shrink-0 text-right text-[11.5px] transition-colors hover:text-ink-2 ${sort === "excess" ? "text-ink-2" : "text-ink-4"}`}
+                >
+                  相对基准{sort === "excess" ? " ↓" : ""}
+                </button>
+              </div>
               <ul className="divide-y divide-line-soft">
-                {result.results.map((hit) => {
+                {preview.map((hit) => {
                   const on = hit.code === code;
+                  const gap = excess(hit);
                   return (
                     <li key={hit.code}>
                       <button
@@ -1059,17 +1181,25 @@ function RuleView() {
                       >
                         <span className="min-w-0 flex-1">
                           <span className="block truncate text-[13.5px] font-medium text-ink">{hit.name}</span>
-                          <span className="num text-[11.5px] text-ink-4">
-                            {hit.code} · {MARKET[hit.market]} {KIND[hit.kind]} · 符合 <span className="num">{hit.matchedCount}</span> 段
+                          <span className="num block truncate text-[11.5px] text-ink-4">
+                            {hit.code} · {MARKET[hit.market]} {KIND[hit.kind]} · 符合 <span className="num">{hit.matchedCount}</span> 段 · 基准{" "}
+                            {pct(hit.baseline.upProbability)}
                           </span>
                         </span>
-                        <span className="num shrink-0 text-[12.5px] text-ink-4">基准 {pct(hit.baseline.upProbability)}</span>
-                        <span className="num w-16 shrink-0 text-right text-[15px] font-bold text-ink">{pct(hit.matched.upProbability)}</span>
+                        <span className="num w-[5.25rem] shrink-0 text-right text-[15px] font-bold text-ink">{pct(hit.matched.upProbability)}</span>
+                        <span className={`num w-[4.5rem] shrink-0 text-right text-[14px] font-semibold ${tone(gap)}`}>{excessText(gap)}</span>
                       </button>
                     </li>
                   );
                 })}
               </ul>
+              {rows.length > RULE_PREVIEW && (
+                <div className="border-t border-line-soft px-4 py-2.5 text-center">
+                  <button type="button" onClick={() => setShowAll((value) => !value)} className="text-[12.5px] text-accent transition-opacity hover:opacity-80">
+                    {showAll ? `只显示前 ${RULE_PREVIEW} 只` : `显示全部 ${rows.length} 只`}
+                  </button>
+                </div>
+              )}
             </section>
           )}
         </>
@@ -1111,11 +1241,22 @@ function RuleView() {
                 </p>
               </div>
 
-              <div className="mt-4 rounded-card border border-line bg-bg-sunk/40">
-                <div className="flex items-baseline justify-between gap-3 px-4 py-3">
-                  <span className="text-[12.5px] text-ink-3">
+              <div className="mt-4 rounded-card border border-line bg-bg-sunk/40 px-4 py-3">
+                <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-[12.5px] leading-[1.7] text-ink-3">
+                  <span>
                     对照全历史基准 · 后市上涨 <span className="num text-ink-2">{pct(detail.result.baseline.upProbability)}</span>
-                    <span className="text-ink-4">（全部 <span className="num">{detail.result.baseline.count}</span> 个交易日）</span>
+                    <span className="text-ink-4">（全部 <span className="num">{detail.result.baseline.count}</span> 个交易日，不看走势）</span>
+                  </span>
+                  <span className="sm:ml-auto">
+                    符合区间相对基准{" "}
+                    <span className={`num ${tone(detail.result.matched.upProbability - detail.result.baseline.upProbability)}`}>
+                      {excessText(detail.result.matched.upProbability - detail.result.baseline.upProbability)}
+                    </span>
+                    {detail.result.matched.upProbability > detail.result.baseline.upProbability
+                      ? "，比这只标的的常态更容易上涨"
+                      : detail.result.matched.upProbability < detail.result.baseline.upProbability
+                        ? "，并不比这只标的的常态更容易上涨"
+                        : "，与这只标的的常态持平"}
                   </span>
                 </div>
               </div>
@@ -1358,7 +1499,7 @@ export default function AnalogsPage() {
           把某只标的最近 3 / 5 / 7 个交易日的每日涨跌当模板，在它自己的历史里找出每一天涨跌方向一致、涨跌幅也接近（在容差内）的若干区间，
           统计这些区间之后 1 / 3 个交易日的涨跌。同一套口径还能筛选全部达标标的（相似区间样本至少 3 段）、并按日回测这套参数的历史准确率；
           收盘后每天自动回测一次并留档，打开回测页即可看到轨迹。另有固定规则口径：直接按「连跌 / 连涨 N 日、累计幅度可限定」这类条件
-          扫全部标的的历史，只保留历史上涨概率达标（阈值可设）的标的、按概率排序，看哪只标的更贴合这条规则。纯粹从价格数据出发，只是历史样本的统计，不是预测。
+          扫全部标的的历史，只保留历史上涨概率达标（阈值可设）的标的，按「符合后上涨概率 − 无条件基准」的超额排序，看哪只标的更贴合这条规则。纯粹从价格数据出发，只是历史样本的统计，不是预测。
         </p>
       </header>
 

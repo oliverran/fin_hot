@@ -4,7 +4,8 @@
 //    GET /api/analogs/screen 用同一套口径筛出全部合格标的；GET /api/analogs/backtest 逐日滚动回测筛选参数的历史准确率；
 //    GET /api/analogs/backtests 读每日自动回测留下的快照（见第 3 条）。
 // 2) 固定规则口径：GET /api/analogs/rules 用一套固定规则（连续 N 日同向、累计幅度可限定）筛出全部标的、
-//    按历史上涨概率从高到低排序（可用 p 只保留上涨比例达阈值的标的）；GET /api/analogs/rule 看单只标的的符合区间与 K 线切片。
+//    按「符合后上涨概率 − 无条件基准」的超额从高到低排序（可用 p 只保留上涨比例达阈值的标的），
+//    并附 reference 给出这条规则下胜率的大致水平（样本达标标的的中位数）；GET /api/analogs/rule 看单只标的的符合区间与 K 线切片。
 // 3) 后台：GET /api/admin/analogs 看自抓日线（美股个股与部分 A 股宽基）的覆盖；
 //    POST /api/admin/analogs/refresh 手动刷新。
 // 4) 排程：美股收盘后（北京时间次日清晨）抓一次自抓标的的日线；日线刷新后再按页面默认口径自动回测一次，
@@ -15,7 +16,7 @@ import { defineServerModule } from "@aihot/backend/modules";
 import { adminHandler } from "@aihot/api/routes/admin-auth";
 import { instruments, type Instrument } from "./universe.ts";
 import { loadSeries, loadCloses, type Bar } from "./backend/series.ts";
-import { analyze, backtest, baselineUpRate, chartSegments, ruleChartSegments, ruleResult, ruleScreen, screen, MIN_MATCHES, type RuleScreen, type Screen, type StreakRule } from "./backend/analog.ts";
+import { analyze, backtest, baselineUpRate, chartSegments, ruleChartSegments, ruleReference, ruleResult, ruleScreen, screen, MIN_MATCHES, type RuleScreen, type Screen, type StreakRule } from "./backend/analog.ts";
 import { recentBacktestRuns, saveBacktestRun, type BacktestSummary } from "./backend/backtests.ts";
 import { coverage, refreshAll } from "./backend/quotes.ts";
 
@@ -223,24 +224,29 @@ export default defineServerModule({
       results.sort((a, b) => b.matched.upProbability - a.matched.upProbability || b.matchedCount - a.matchedCount);
       return reply.header("Cache-Control", CACHE_CONTROL).send({ window: params.window, horizon: params.horizon, percent: params.percent, tolerance: params.tolPercent, minMatches: MIN_MATCHES, count: results.length, results });
     });
-    // 固定规则筛选：把「连续 N 日同向（累计幅度可限定）」套进全部标的历史，列出符合区间样本足够、且上涨比例达阈值的标的、按历史上涨概率从高到低。
+    // 固定规则筛选：把「连续 N 日同向（累计幅度可限定）」套进全部标的历史，列出符合区间样本足够、且上涨比例达阈值的标的，
+    // 按「符合后上涨概率 − 无条件基准」的超额从高到低（再比概率、样本数）；另附 reference 说明这条规则下胜率的大致水平。
     app.get("/api/analogs/rules", async (req, reply) => {
       const params = readRuleQuery(req.query as { n?: string; h?: string; dir?: string; m?: string; mt?: string; p?: string });
       if (!params) return reply.code(400).send({ error: "Unsupported parameters" });
       const list = await instruments();
       const map = await allCloses();
       const rule: StreakRule = { streak: params.streak, direction: params.direction, move: params.move, moveTolerance: params.moveTolerance };
-      const results: Array<ReturnType<typeof publicInstrument> & RuleScreen> = [];
+      // 先不按阈值筛，收下所有样本下限达标的标的：既用来算参照（这条规则下胜率大致多少），也在内存里按阈值筛。
+      const qualified: Array<ReturnType<typeof publicInstrument> & RuleScreen> = [];
       for (const item of list) {
         const bars = map.get(item.code);
         if (!bars || bars.length === 0) continue;
-        const hit = ruleScreen(bars, rule, params.horizon, MIN_MATCHES, params.threshold);
-        if (hit) results.push({ ...publicInstrument(item), ...hit });
+        const hit = ruleScreen(bars, rule, params.horizon, MIN_MATCHES);
+        if (hit) qualified.push({ ...publicInstrument(item), ...hit });
       }
-      results.sort((a, b) => b.matched.upProbability - a.matched.upProbability || b.matchedCount - a.matchedCount);
+      const excess = (hit: RuleScreen) => hit.matched.upProbability - hit.baseline.upProbability;
+      const results = qualified.filter((hit) => hit.matched.upProbability >= params.threshold);
+      results.sort((a, b) => excess(b) - excess(a) || b.matched.upProbability - a.matched.upProbability || b.matchedCount - a.matchedCount);
       return reply.header("Cache-Control", CACHE_CONTROL).send({
         streak: params.streak, direction: params.direction, move: params.move, moveTolerance: params.moveTolerance,
-        horizon: params.horizon, percent: params.percent, minMatches: MIN_MATCHES, count: results.length, results,
+        horizon: params.horizon, percent: params.percent, minMatches: MIN_MATCHES, reference: ruleReference(qualified),
+        count: results.length, results,
       });
     });
     // 固定规则单只标的：列出全部符合区间与其后 H 日表现，并附各区间日线切片供页面画 K 线。

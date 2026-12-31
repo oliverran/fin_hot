@@ -11,7 +11,7 @@ import { buildApp } from "../../../apps/api/src/app.ts";
 import { closeDb, sql } from "@aihot/backend/db";
 import { installModules } from "@aihot/backend/modules";
 import { beijingDate } from "@aihot/contracts/time";
-import { analyze, backtest, MIN_MATCHES, pearson, ruleResult, ruleScreen, screen, type Bar, type StreakRule } from "../backend/analog.ts";
+import { analyze, backtest, MIN_MATCHES, pearson, ruleReference, ruleResult, ruleScreen, screen, type Bar, type StreakRule } from "../backend/analog.ts";
 import { recentBacktestRuns, saveBacktestRun } from "../backend/backtests.ts";
 import { backfillQuoteBars, coverage, parseQuoteBars, type QuoteBar } from "../backend/quotes.ts";
 import { SELF_FETCHED, type Instrument } from "../universe.ts";
@@ -47,14 +47,28 @@ function seeded(seed: number, n: number): Bar[] {
   return Array.from({ length: n }, (_, i) => ({ date: isoDay(i), close: 50 + next() * 50 }));
 }
 
+/** 一批收盘价对应的测试日线行。 */
+function quoteRows(code: string, closes: readonly number[]) {
+  return closes.map((close, i) => ({ code, trade_date: isoDay(i), open: close, high: close, low: close, close, source: "test" }));
+}
+
 before(async () => {
-  await sql`DELETE FROM analogs_quotes WHERE code = 'AAPL'`;
-  const bars = periodic(40);
-  await sql`INSERT INTO analogs_quotes ${sql(bars.map((bar) => ({ code: "AAPL", trade_date: bar.date, open: bar.close, high: bar.close, low: bar.close, close: bar.close, source: "test" })))}`;
+  await sql`DELETE FROM analogs_quotes WHERE code IN ('AAPL', 'MSFT', 'GOOGL')`;
+  // 微软：每 4 个交易日里连跌 3 天、第 4 天反弹，3 连跌的区间之后几乎必涨；
+  // 谷歌：一路阴跌，3 连跌之后依然下跌。两只用来对照「相对基准」的排序与参照口径。
+  const msft: number[] = [];
+  let price = 200;
+  for (let i = 0; i < 40; i++) msft.push((price += i % 4 === 3 ? 5 : -1));
+  const googl = Array.from({ length: 40 }, (_, i) => 300 - i * 0.5);
+  await sql`INSERT INTO analogs_quotes ${sql([
+    ...quoteRows("AAPL", periodic(40).map((bar) => bar.close)),
+    ...quoteRows("MSFT", msft),
+    ...quoteRows("GOOGL", googl),
+  ])}`;
 });
 
 after(async () => {
-  await sql`DELETE FROM analogs_quotes WHERE code = 'AAPL'`;
+  await sql`DELETE FROM analogs_quotes WHERE code IN ('AAPL', 'MSFT', 'GOOGL')`;
   await sql`DELETE FROM analogs_backtests`;
   await app.close();
   installModules([]);
@@ -220,6 +234,16 @@ test("规则筛选：按上涨概率阈值只保留达标的标的", () => {
   assert.equal(ruleScreen(bars, rule(3, "down"), 1, MIN_MATCHES, 0.8), null);
 });
 
+test("规则参照：取样本达标标的的中位数，一只都没有时为 null", () => {
+  const outcome = (upProbability: number) => ({ count: 10, up: Math.round(upProbability * 10), upProbability, mean: 0, median: 0 });
+  const hit = (upProbability: number, baseline: number) => ({ asOf: isoDay(0), matchedCount: 10, matched: outcome(upProbability), baseline: outcome(baseline) });
+
+  assert.equal(ruleReference([]), null);
+  assert.deepEqual(ruleReference([hit(0.4, 0.5), hit(0.6, 0.55), hit(0.9, 0.6)]), { count: 3, upProbability: 0.6, baseline: 0.55 });
+  // 偶数个取中间两个的平均，避免个别极端标的把参照带偏。
+  assert.equal(ruleReference([hit(0.1, 0.5), hit(0.9, 0.6)])!.upProbability, 0.5);
+});
+
 test("每日快照：写入后按运行日读回，同一天重跑只覆盖那一行", async () => {
   const params = { window: 3, horizon: 1, percent: 80, tolPercent: 1 };
   const summary = { instruments: 12, start: isoDay(0), end: isoDay(29), days: 10, picks: 30, hits: 24, rate: 0.8, meanForward: 0.01, matchedRate: 0.85, baseline: 0.52 };
@@ -350,19 +374,47 @@ test("接口：公开读得到，参数不合法回 400，后台未登录回 401
   const rules = await app.inject({ method: "GET", url: "/api/analogs/rules?n=3&h=1&dir=down" });
   assert.equal(rules.statusCode, 200);
   assert.equal(rules.headers["cache-control"], "public, max-age=300, s-maxage=300, must-revalidate");
-  const rulesBody = rules.json() as { streak: number; direction: string; horizon: number; percent: number; minMatches: number; results: Array<{ matched: { upProbability: number } }> };
+  const rulesBody = rules.json() as {
+    streak: number;
+    direction: string;
+    horizon: number;
+    percent: number;
+    minMatches: number;
+    reference: { count: number; upProbability: number; baseline: number } | null;
+    results: Array<{ code: string; matched: { upProbability: number }; baseline: { upProbability: number } }>;
+  };
   assert.equal(rulesBody.streak, 3);
   assert.equal(rulesBody.direction, "down");
   assert.equal(rulesBody.percent, 0);
   assert.equal(rulesBody.minMatches, MIN_MATCHES);
-  assert.ok(Array.isArray(rulesBody.results));
+  // 参照按「样本达标、尚未按阈值筛过」的标的算；阈值 0 时全都在结果里。
+  assert.ok(rulesBody.reference);
+  assert.equal(rulesBody.reference!.count, rulesBody.results.length);
+  assert.ok(rulesBody.reference!.upProbability >= 0 && rulesBody.reference!.upProbability <= 1);
+  assert.ok(rulesBody.reference!.baseline >= 0 && rulesBody.reference!.baseline <= 1);
 
-  // 带上上涨概率阈值：只保留达标的标的，响应回显阈值。
+  // 默认按「符合后上涨概率 − 无条件基准」从高到低：连跌后必反弹的微软，排在连跌后继续阴跌的谷歌前面。
+  const codes = rulesBody.results.map((hit) => hit.code);
+  assert.ok(codes.includes("MSFT") && codes.includes("GOOGL"));
+  assert.ok(codes.indexOf("MSFT") < codes.indexOf("GOOGL"));
+  const gaps = rulesBody.results.map((hit) => hit.matched.upProbability - hit.baseline.upProbability);
+  assert.deepEqual(gaps, [...gaps].sort((a, b) => b - a));
+  const msft = rulesBody.results.find((hit) => hit.code === "MSFT")!;
+  assert.equal(msft.matched.upProbability, 1);
+  assert.ok(msft.baseline.upProbability > 0.2 && msft.baseline.upProbability < 0.3);
+  const googl = rulesBody.results.find((hit) => hit.code === "GOOGL")!;
+  assert.equal(googl.matched.upProbability, 0);
+  assert.equal(googl.baseline.upProbability, 0);
+
+  // 带上上涨概率阈值：只保留达标的标的，响应回显阈值；参照不随阈值变（它算的是样本达标的全体）。
   const filtered = await app.inject({ method: "GET", url: "/api/analogs/rules?n=3&h=1&dir=down&p=80" });
   assert.equal(filtered.statusCode, 200);
   const filteredBody = filtered.json() as typeof rulesBody;
   assert.equal(filteredBody.percent, 80);
+  assert.ok(filteredBody.results.some((hit) => hit.code === "MSFT"));
+  assert.ok(!filteredBody.results.some((hit) => hit.code === "GOOGL"));
   for (const hit of filteredBody.results) assert.ok(hit.matched.upProbability >= 0.8);
+  assert.deepEqual(filteredBody.reference, rulesBody.reference);
 
   const one = await app.inject({ method: "GET", url: "/api/analogs/rule?code=AAPL&n=3&h=1&dir=up&m=5&mt=1" });
   assert.equal(one.statusCode, 200);

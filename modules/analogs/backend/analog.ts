@@ -493,6 +493,36 @@ export function ruleScreen(bars: readonly Bar[], rule: StreakRule, horizon: numb
   return { asOf: result.asOf, matchedCount: result.matchedCount, matched: result.matched, baseline: result.baseline };
 }
 
+/** 一组达标标的的参照：样本数，以及「符合后上涨概率」与「无条件基准」的中位数（小数，0..1）。 */
+export interface RuleReference {
+  /** 样本下限达标、尚未按上涨概率阈值筛过的标的数。 */
+  count: number;
+  /** 这些标的「符合后上涨概率」的中位数。 */
+  upProbability: number;
+  /** 这些标的「无条件基准」的中位数。 */
+  baseline: number;
+}
+
+/** 样本的中位数；偶数个取中间两个的平均。 */
+function middle(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/**
+ * 参照口径：用中位数而不是均值，避免个别极端标的把参照带偏。返回 null 表示一组样本都没有。
+ * 页面用它说明「这条规则下的历史胜率大概在什么水平」，好让读者知道该把上涨概率阈值设到哪里。
+ */
+export function ruleReference(hits: readonly RuleScreen[]): RuleReference | null {
+  if (hits.length === 0) return null;
+  return {
+    count: hits.length,
+    upProbability: middle(hits.map((hit) => hit.matched.upProbability)),
+    baseline: middle(hits.map((hit) => hit.baseline.upProbability)),
+  };
+}
+
 /** 规则命中的各历史区间的日线切片，与 result.matches 同序。 */
 export interface RuleChart {
   matches: ChartSegment[];
