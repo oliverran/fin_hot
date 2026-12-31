@@ -87,12 +87,27 @@ interface ScreenHit extends Instrument {
 
 interface ScreenResponse { window: number; horizon: number; percent: number; tolerance: number; minMatches: number; count: number; results: ScreenHit[] }
 
+/** 一只标的当下（最新交易日为止）与目标规则的匹配程度：最近 N 日方向、末尾连续同向天数与累计涨跌幅。 */
+interface RuleApproach {
+  asOf: string;
+  /** 最近 N 个交易日的每日方向：1 涨、-1 跌、0 平，从早到晚。 */
+  recent: number[];
+  /** 末尾连续同向（规则方向）的交易日数，最多计到 N。 */
+  trailing: number;
+  /** 最近 N 个交易日的累计涨跌幅（小数）。 */
+  change: number;
+  /** 当下是否已满足整条规则（方向凑齐 N 日，设了幅度时也要在容差内）。 */
+  matched: boolean;
+}
+
 /** 规则口径下一只标的的统计（列表用）。 */
 interface RuleHit extends Instrument {
   asOf: string;
   matchedCount: number;
   matched: Outcome;
   baseline: Outcome;
+  /** 当下离这条规则还有多远；日线太短时为 null。 */
+  approach: RuleApproach | null;
 }
 
 /** 一组成交样本的参照：样本数，以及「符合后上涨概率」与「无条件基准」的中位数（小数，0..1）。 */
@@ -861,11 +876,43 @@ function ruleText(streak: number, direction: "down" | "up", move: number | null,
   return `${base}、且累计${direction === "down" ? "跌" : "涨"}幅 ≈ ${move}%（±${moveTolerance} 点）`;
 }
 
+/** 最近 N 日的涨跌形态：涨红、跌绿、平灰，与站内行情口径一致。 */
+function RecentStreak({ recent }: { recent: number[] }) {
+  return (
+    <span className="inline-flex items-center gap-[3px] align-middle">
+      {recent.map((dir, index) => (
+        <span
+          key={index}
+          className={`num inline-grid size-[17px] place-items-center rounded-[5px] text-[11px] font-medium ${dir > 0 ? "bg-hot-soft text-hot" : dir < 0 ? "bg-ok-soft text-ok" : "bg-bg-sunk text-ink-4"}`}
+        >
+          {dir > 0 ? "涨" : dir < 0 ? "跌" : "平"}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+/**
+ * 当下与规则的距离：末尾连续同向的天数离 streak 还差几日。
+ * 已凑齐（设了幅度时还要落在容差内）＝已符合；最近一个交易日反向＝最近反向。
+ */
+function approachText(approach: RuleApproach, streak: number, direction: "down" | "up"): { label: string; tone: string; hint: string } {
+  const way = direction === "down" ? "跌" : "涨";
+  if (approach.matched) {
+    return { label: "已符合", tone: "text-accent", hint: `最近 ${streak} 个交易日正好是「连${way} ${streak} 日」，眼下就踩在这条规则上。` };
+  }
+  if (approach.trailing === 0) {
+    return { label: "最近反向", tone: "text-ink-4", hint: `最近一个交易日没有${way}，眼下还没开始走这条规则的形态。` };
+  }
+  const left = Math.max(1, streak - approach.trailing);
+  return { label: `差 ${left} 日`, tone: "text-ink-2", hint: `已经连${way} ${approach.trailing} 日，再连${way} ${left} 日就凑齐「连${way} ${streak} 日」。` };
+}
+
 /**
  * 规则视图：把「连续 N 日同向、累计幅度可限定」这套固定规则套进全部标的历史，列出符合区间样本足够的标的，
  * 默认按「符合后上涨概率 − 无条件基准」的超额从高到低——超额为正，说明这条规则出现后比该标的的常态更容易上涨。
  * 参数一改就自动重跑（进本页也会先跑一次），不用再点按钮；点某只标的展开它符合的区间清单与 K 线。
- * 与「走势」不同，这里不看当下形态，只算这条规则在各标的历次出现后的表现，用来对照哪个标的更适合这条规则。
+ * 历史统计之外，每只标的还会标出「最近 N 日的形态」和离这条规则还差几日，方便对照现状挑出眼下正在接近的。
  */
 function RuleView() {
   const [direction, setDirection] = useState<"down" | "up">("down");
@@ -884,6 +931,8 @@ function RuleView() {
   const [sort, setSort] = useState<"excess" | "probability">("excess");
   /** 是否展开「显示全部」。 */
   const [showAll, setShowAll] = useState(false);
+  /** 是否只看当下接近的（已符合或再走 1 个交易日就凑齐）；纯前端过滤，不影响接口口径。 */
+  const [nearOnly, setNearOnly] = useState(false);
   /** 失败后手动重试用：变一下就重新触发下面那次自动筛选。 */
   const [tick, setTick] = useState(0);
   /** 展开看区间的标的代码；空串表示没有展开。 */
@@ -956,7 +1005,15 @@ function RuleView() {
       ? b.matched.upProbability - a.matched.upProbability || b.matchedCount - a.matchedCount
       : excess(b) - excess(a) || b.matched.upProbability - a.matched.upProbability || b.matchedCount - a.matchedCount,
   );
-  const preview = showAll ? rows : rows.slice(0, RULE_PREVIEW);
+  // 只看当下接近的：按已跑出来那次的连续天数算，已符合或再走 1 个交易日就凑齐。
+  const shownStreak = result?.streak ?? streak;
+  const isNear = (hit: RuleHit) => hit.approach !== null && (hit.approach.matched || hit.approach.trailing >= shownStreak - 1);
+  const listed = nearOnly ? rows.filter(isNear) : rows;
+  const page = showAll ? listed : listed.slice(0, RULE_PREVIEW);
+  const nearCount = rows.filter(isNear).length;
+  // 展开的这只标的的当下形态：列表响应里已经带回，直接用，不必再请求一次。
+  const approached = result?.results.find((hit) => hit.code === code)?.approach ?? null;
+  const approachedText = approached && result ? approachText(approached, result.streak, result.direction) : null;
   const ruleLabel = ruleText(streak, direction, moveOn ? move : null, moveTolerance);
 
   return (
@@ -964,7 +1021,7 @@ function RuleView() {
       <section className="rounded-card border border-line bg-surface p-4 sm:p-5">
         <div className="well rounded-card px-4 py-3">
           <p className="text-[13px] font-semibold text-ink-2">怎么用</p>
-          <ol className="mt-1.5 grid gap-1 text-[12.5px] leading-[1.7] text-ink-3 sm:grid-cols-3 sm:gap-4">
+          <ol className="mt-1.5 grid gap-1 text-[12.5px] leading-[1.7] text-ink-3 sm:grid-cols-2 sm:gap-4 lg:grid-cols-4">
             <li>
               <span className="num text-ink-4">1 </span>选一条规则：连续几日同向，可再加累计幅度。
             </li>
@@ -972,7 +1029,10 @@ function RuleView() {
               <span className="num text-ink-4">2 </span>看哪些标的历史上符合它，并挑「相对基准」为正的——出现这条规则后，比不看走势的常态更容易上涨。
             </li>
             <li>
-              <span className="num text-ink-4">3 </span>点开某只标的，看它历次符合的区间和之后的走法。
+              <span className="num text-ink-4">3 </span>再看每行的「最近 {streak} 日」：状态是「已符合」或「差 1 日」的，眼下正接近这条规则，可以重点关注。
+            </li>
+            <li>
+              <span className="num text-ink-4">4 </span>点开某只标的，看它历次符合的区间和之后的走法。
             </li>
           </ol>
           <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
@@ -1147,60 +1207,99 @@ function RuleView() {
                 : "换一组参数（放宽幅度、减少连续天数）再试。"}
             </Notice>
           ) : (
-            <section className="mt-4 overflow-hidden rounded-card border border-line bg-surface">
-              <div className="flex items-center gap-3 border-b border-line-soft bg-bg-sunk/40 px-4 py-2">
-                <span className="min-w-0 flex-1 text-[11.5px] text-ink-4">标的 · 符合区间 · 无条件基准</span>
-                <button
-                  type="button"
-                  onClick={() => setSort("probability")}
-                  title="历史上这条规则出现的区间里，之后观察期内收涨的比例。"
-                  className={`w-[5.25rem] shrink-0 text-right text-[11.5px] transition-colors hover:text-ink-2 ${sort === "probability" ? "text-ink-2" : "text-ink-4"}`}
-                >
-                  符合后上涨概率{sort === "probability" ? " ↓" : ""}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSort("excess")}
-                  title="符合后上涨概率 − 无条件基准，单位是百分点；正数表示出现这条规则后，比不看走势的常态更容易上涨。"
-                  className={`w-[4.5rem] shrink-0 text-right text-[11.5px] transition-colors hover:text-ink-2 ${sort === "excess" ? "text-ink-2" : "text-ink-4"}`}
-                >
-                  相对基准{sort === "excess" ? " ↓" : ""}
-                </button>
+            <>
+              <div className="mt-4 flex flex-wrap items-baseline gap-x-3 gap-y-1.5">
+                <label className="flex items-center gap-2 text-[12.5px] text-ink-3" title="只留当下正好符合这条规则、或再走 1 个交易日就凑齐的标的。">
+                  <input
+                    type="checkbox"
+                    checked={nearOnly}
+                    onChange={(event) => {
+                      setNearOnly(event.target.checked);
+                      setShowAll(false);
+                    }}
+                    className="size-4 accent-[var(--accent)]"
+                  />
+                  只看当下接近的
+                </label>
+                <span className="num text-[11.5px] text-ink-4">
+                  {nearCount} / {rows.length} 只
+                </span>
+                <span className="text-[11.5px] leading-relaxed text-ink-4">
+                  「最近 {result.streak} 日」是近 {result.streak} 个交易日的涨跌；后面的状态说明它离这条规则还有多远。
+                </span>
               </div>
-              <ul className="divide-y divide-line-soft">
-                {preview.map((hit) => {
-                  const on = hit.code === code;
-                  const gap = excess(hit);
-                  return (
-                    <li key={hit.code}>
-                      <button
-                        type="button"
-                        aria-pressed={on}
-                        onClick={() => setCode(on ? "" : hit.code)}
-                        className={`flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-bg-sunk/50 ${on ? "bg-accent-soft/30" : ""}`}
-                      >
-                        <span className="min-w-0 flex-1">
-                          <span className="block truncate text-[13.5px] font-medium text-ink">{hit.name}</span>
-                          <span className="num block truncate text-[11.5px] text-ink-4">
-                            {hit.code} · {MARKET[hit.market]} {KIND[hit.kind]} · 符合 <span className="num">{hit.matchedCount}</span> 段 · 基准{" "}
-                            {pct(hit.baseline.upProbability)}
-                          </span>
-                        </span>
-                        <span className="num w-[5.25rem] shrink-0 text-right text-[15px] font-bold text-ink">{pct(hit.matched.upProbability)}</span>
-                        <span className={`num w-[4.5rem] shrink-0 text-right text-[14px] font-semibold ${tone(gap)}`}>{excessText(gap)}</span>
+              {listed.length === 0 ? (
+                <Notice>
+                  眼下没有标的正接近这条规则（已符合或只差 1 日）。取消勾选可以看全部 <span className="num">{rows.length}</span> 只，
+                  或直接点某只标的看它历史上符合的区间。
+                </Notice>
+              ) : (
+                <section className="mt-3 overflow-hidden rounded-card border border-line bg-surface">
+                  <div className="flex items-center gap-3 border-b border-line-soft bg-bg-sunk/40 px-4 py-2">
+                    <span className="min-w-0 flex-1 text-[11.5px] text-ink-4">标的 · 符合区间 · 无条件基准 · 当下走势</span>
+                    <button
+                      type="button"
+                      onClick={() => setSort("probability")}
+                      title="历史上这条规则出现的区间里，之后观察期内收涨的比例。"
+                      className={`w-[5.25rem] shrink-0 text-right text-[11.5px] transition-colors hover:text-ink-2 ${sort === "probability" ? "text-ink-2" : "text-ink-4"}`}
+                    >
+                      符合后上涨概率{sort === "probability" ? " ↓" : ""}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSort("excess")}
+                      title="符合后上涨概率 − 无条件基准，单位是百分点；正数表示出现这条规则后，比不看走势的常态更容易上涨。"
+                      className={`w-[4.5rem] shrink-0 text-right text-[11.5px] transition-colors hover:text-ink-2 ${sort === "excess" ? "text-ink-2" : "text-ink-4"}`}
+                    >
+                      相对基准{sort === "excess" ? " ↓" : ""}
+                    </button>
+                  </div>
+                  <ul className="divide-y divide-line-soft">
+                    {page.map((hit) => {
+                      const on = hit.code === code;
+                      const gap = excess(hit);
+                      const recent = hit.approach ? approachText(hit.approach, result.streak, result.direction) : null;
+                      return (
+                        <li key={hit.code}>
+                          <button
+                            type="button"
+                            aria-pressed={on}
+                            onClick={() => setCode(on ? "" : hit.code)}
+                            className={`flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-bg-sunk/50 ${on ? "bg-accent-soft/30" : ""}`}
+                          >
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-[13.5px] font-medium text-ink">{hit.name}</span>
+                              <span className="num block truncate text-[11.5px] text-ink-4">
+                                {hit.code} · {MARKET[hit.market]} {KIND[hit.kind]} · 符合 <span className="num">{hit.matchedCount}</span> 段 · 基准{" "}
+                                {pct(hit.baseline.upProbability)}
+                              </span>
+                              {hit.approach && recent && (
+                                <span className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11.5px] text-ink-4">
+                                  <span className="num">最近 {result.streak} 日</span>
+                                  <RecentStreak recent={hit.approach.recent} />
+                                  <span className={`font-medium ${recent.tone}`} title={recent.hint}>
+                                    {recent.label}
+                                  </span>
+                                </span>
+                              )}
+                            </span>
+                            <span className="num w-[5.25rem] shrink-0 text-right text-[15px] font-bold text-ink">{pct(hit.matched.upProbability)}</span>
+                            <span className={`num w-[4.5rem] shrink-0 text-right text-[14px] font-semibold ${tone(gap)}`}>{excessText(gap)}</span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {listed.length > RULE_PREVIEW && (
+                    <div className="border-t border-line-soft px-4 py-2.5 text-center">
+                      <button type="button" onClick={() => setShowAll((value) => !value)} className="text-[12.5px] text-accent transition-opacity hover:opacity-80">
+                        {showAll ? `只显示前 ${RULE_PREVIEW} 只` : `显示全部 ${listed.length} 只`}
                       </button>
-                    </li>
-                  );
-                })}
-              </ul>
-              {rows.length > RULE_PREVIEW && (
-                <div className="border-t border-line-soft px-4 py-2.5 text-center">
-                  <button type="button" onClick={() => setShowAll((value) => !value)} className="text-[12.5px] text-accent transition-opacity hover:opacity-80">
-                    {showAll ? `只显示前 ${RULE_PREVIEW} 只` : `显示全部 ${rows.length} 只`}
-                  </button>
-                </div>
+                    </div>
+                  )}
+                </section>
               )}
-            </section>
+            </>
           )}
         </>
       ) : null}
@@ -1232,6 +1331,20 @@ function RuleView() {
                 」在 <span className="num">{detail.result.historyStart}</span> ~ <span className="num">{detail.result.asOf}</span> 的历史里共出现{" "}
                 <span className="num">{detail.result.matchedCount}</span> 段（更长行情里每个满足条件的窗口各算一段）。
               </p>
+              {approached && approachedText && (
+                <div className="well mt-2 rounded-card px-4 py-3 text-[12.5px] leading-[1.75] text-ink-3">
+                  <span className="mr-1.5 inline-flex flex-wrap items-center gap-1.5 align-middle">
+                    <span className="font-semibold text-ink-2">当下</span>
+                    <span className="num text-ink-4">最近 {detail.result.streak} 日</span>
+                    <RecentStreak recent={approached.recent} />
+                    <span className={`font-semibold ${approachedText.tone}`}>{approachedText.label}</span>
+                  </span>
+                  <span className="text-ink-4">
+                    （这段累计 <span className={`num ${tone(approached.change)}`}>{signedPct(approached.change)}</span>）
+                  </span>
+                  <span> {approachedText.hint}</span>
+                </div>
+              )}
 
               <div className="mt-3 space-y-3">
                 <OutcomeCard label={`符合区间（${detail.result.matchedCount} 段）`} hint={ruleText(detail.result.streak, detail.result.direction, detail.result.move, detail.result.moveTolerance)} outcome={detail.result.matched} />

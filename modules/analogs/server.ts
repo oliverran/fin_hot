@@ -16,7 +16,7 @@ import { defineServerModule } from "@aihot/backend/modules";
 import { adminHandler } from "@aihot/api/routes/admin-auth";
 import { instruments, type Instrument } from "./universe.ts";
 import { loadSeries, loadCloses, type Bar } from "./backend/series.ts";
-import { analyze, backtest, baselineUpRate, chartSegments, ruleChartSegments, ruleReference, ruleResult, ruleScreen, screen, MIN_MATCHES, type RuleScreen, type Screen, type StreakRule } from "./backend/analog.ts";
+import { analyze, backtest, baselineUpRate, chartSegments, ruleApproach, ruleChartSegments, ruleReference, ruleResult, ruleScreen, screen, MIN_MATCHES, type RuleApproach, type RuleScreen, type Screen, type StreakRule } from "./backend/analog.ts";
 import { recentBacktestRuns, saveBacktestRun, type BacktestSummary } from "./backend/backtests.ts";
 import { coverage, refreshAll } from "./backend/quotes.ts";
 
@@ -233,12 +233,13 @@ export default defineServerModule({
       const map = await allCloses();
       const rule: StreakRule = { streak: params.streak, direction: params.direction, move: params.move, moveTolerance: params.moveTolerance };
       // 先不按阈值筛，收下所有样本下限达标的标的：既用来算参照（这条规则下胜率大致多少），也在内存里按阈值筛。
-      const qualified: Array<ReturnType<typeof publicInstrument> & RuleScreen> = [];
+      // 每只再带上「当下匹配程度」（最近 streak 日的方向与还差几日），供页面观察现状。
+      const qualified: Array<ReturnType<typeof publicInstrument> & RuleScreen & { approach: RuleApproach | null }> = [];
       for (const item of list) {
         const bars = map.get(item.code);
         if (!bars || bars.length === 0) continue;
         const hit = ruleScreen(bars, rule, params.horizon, MIN_MATCHES);
-        if (hit) qualified.push({ ...publicInstrument(item), ...hit });
+        if (hit) qualified.push({ ...publicInstrument(item), ...hit, approach: ruleApproach(bars, rule) });
       }
       const excess = (hit: RuleScreen) => hit.matched.upProbability - hit.baseline.upProbability;
       const results = qualified.filter((hit) => hit.matched.upProbability >= params.threshold);

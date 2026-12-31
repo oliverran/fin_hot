@@ -11,7 +11,7 @@ import { buildApp } from "../../../apps/api/src/app.ts";
 import { closeDb, sql } from "@aihot/backend/db";
 import { installModules } from "@aihot/backend/modules";
 import { beijingDate } from "@aihot/contracts/time";
-import { analyze, backtest, MIN_MATCHES, pearson, ruleReference, ruleResult, ruleScreen, screen, type Bar, type StreakRule } from "../backend/analog.ts";
+import { analyze, backtest, MIN_MATCHES, pearson, ruleApproach, ruleReference, ruleResult, ruleScreen, screen, type Bar, type StreakRule } from "../backend/analog.ts";
 import { recentBacktestRuns, saveBacktestRun } from "../backend/backtests.ts";
 import { backfillQuoteBars, coverage, parseQuoteBars, type QuoteBar } from "../backend/quotes.ts";
 import { SELF_FETCHED, type Instrument } from "../universe.ts";
@@ -234,6 +234,29 @@ test("规则筛选：按上涨概率阈值只保留达标的标的", () => {
   assert.equal(ruleScreen(bars, rule(3, "down"), 1, MIN_MATCHES, 0.8), null);
 });
 
+test("当下匹配程度：最近 N 日形态、末尾连续同向天数与是否已符合", () => {
+  const bars = (closes: number[]): Bar[] => closes.map((close, i) => ({ date: isoDay(i), close }));
+
+  // 最近三日的方向依次是 涨、跌、跌：末尾连跌 2 日，再跌一天就凑齐「连跌 3 日」。
+  const near = ruleApproach(bars([10, 11, 10, 9]), rule(3, "down"));
+  assert.ok(near);
+  assert.deepEqual(near.recent, [1, -1, -1]);
+  assert.equal(near.trailing, 2);
+  assert.equal(near.matched, false);
+  assert.ok(Math.abs(near.change + 0.1) < 1e-9);
+
+  // 末尾 3 日全跌：方向凑齐，不限幅度时算已符合。
+  assert.equal(ruleApproach(bars([10, 9, 8, 7]), rule(3, "down"))!.matched, true);
+  // 同一段但要求累计跌幅 ≈ 3%（±1 点）：实际跌了 30%，方向对了幅度不对，不算符合。
+  assert.equal(ruleApproach(bars([10, 9, 8, 7]), rule(3, "down", 3, 1))!.matched, false);
+  // 最近一日反向：末尾连续同向归零，眼下还没开始走这条规则的形态。
+  assert.equal(ruleApproach(bars([10, 9, 8, 9]), rule(3, "down"))!.trailing, 0);
+  // 连涨口径对称。
+  assert.deepEqual(ruleApproach(bars([10, 11, 12, 13]), rule(3, "up"))!.recent, [1, 1, 1]);
+  // 日线不足 streak + 1 天时不给结论。
+  assert.equal(ruleApproach(bars([10, 9, 8]), rule(3, "down")), null);
+});
+
 test("规则参照：取样本达标标的的中位数，一只都没有时为 null", () => {
   const outcome = (upProbability: number) => ({ count: 10, up: Math.round(upProbability * 10), upProbability, mean: 0, median: 0 });
   const hit = (upProbability: number, baseline: number) => ({ asOf: isoDay(0), matchedCount: 10, matched: outcome(upProbability), baseline: outcome(baseline) });
@@ -381,7 +404,12 @@ test("接口：公开读得到，参数不合法回 400，后台未登录回 401
     percent: number;
     minMatches: number;
     reference: { count: number; upProbability: number; baseline: number } | null;
-    results: Array<{ code: string; matched: { upProbability: number }; baseline: { upProbability: number } }>;
+    results: Array<{
+      code: string;
+      matched: { upProbability: number };
+      baseline: { upProbability: number };
+      approach: { recent: number[]; trailing: number; change: number; matched: boolean } | null;
+    }>;
   };
   assert.equal(rulesBody.streak, 3);
   assert.equal(rulesBody.direction, "down");
@@ -405,6 +433,15 @@ test("接口：公开读得到，参数不合法回 400，后台未登录回 401
   const googl = rulesBody.results.find((hit) => hit.code === "GOOGL")!;
   assert.equal(googl.matched.upProbability, 0);
   assert.equal(googl.baseline.upProbability, 0);
+
+  // 每只标的都带回「当下匹配程度」：谷歌一路阴跌，末尾正好连跌 3 日；
+  // 微软的末尾三日是「跌、跌、涨」，方向已经断了。
+  assert.deepEqual(googl.approach!.recent, [-1, -1, -1]);
+  assert.equal(googl.approach!.trailing, 3);
+  assert.equal(googl.approach!.matched, true);
+  assert.deepEqual(msft.approach!.recent, [-1, -1, 1]);
+  assert.equal(msft.approach!.trailing, 0);
+  assert.equal(msft.approach!.matched, false);
 
   // 带上上涨概率阈值：只保留达标的标的，响应回显阈值；参照不随阈值变（它算的是样本达标的全体）。
   const filtered = await app.inject({ method: "GET", url: "/api/analogs/rules?n=3&h=1&dir=down&p=80" });

@@ -493,6 +493,49 @@ export function ruleScreen(bars: readonly Bar[], rule: StreakRule, horizon: numb
   return { asOf: result.asOf, matchedCount: result.matchedCount, matched: result.matched, baseline: result.baseline };
 }
 
+/**
+ * 一只标的当下（最新交易日为止）与目标规则的匹配程度：最近 streak 个交易日的每日方向、
+ * 末尾连续同向的交易日数，以及最近 streak 个交易日的累计涨跌幅。
+ * 历史统计回答「这条规则以前管不管用」，这里回答「眼下这只标的离这条规则还有多远」。
+ */
+export interface RuleApproach {
+  /** 最新交易日。 */
+  asOf: string;
+  /** 最近 streak 个交易日的每日方向：1 涨、-1 跌、0 平，从早到晚。 */
+  recent: number[];
+  /** 末尾连续同向（规则方向）的交易日数，最多计到 streak。 */
+  trailing: number;
+  /** 最近 streak 个交易日的累计涨跌幅（小数）。 */
+  change: number;
+  /** 当下是否已满足整条规则：方向凑齐 streak 日，设了幅度时累计涨跌幅也在容差内。 */
+  matched: boolean;
+}
+
+/** 每日方向：涨 1、跌 -1、平 0（规则要求严格同向，平不算同向）。 */
+function dailyDirection(diff: number): number {
+  return diff > 0 ? 1 : diff < 0 ? -1 : 0;
+}
+
+/** 当下与规则的匹配程度；日线不足 streak + 1 天时返回 null。 */
+export function ruleApproach(bars: readonly Bar[], rule: StreakRule): RuleApproach | null {
+  const last = bars.length - 1;
+  if (last < rule.streak) return null;
+  const closes = bars.map((bar) => bar.close);
+  // 最近 streak 日的方向，同时数出末尾连续同向的天数（遇到反向就归零，天然不超过 streak）。
+  const want = rule.direction === "down" ? -1 : 1;
+  const recent: number[] = [];
+  let trailing = 0;
+  for (let i = last - rule.streak + 1; i <= last; i++) {
+    const dir = dailyDirection(closes[i]! - closes[i - 1]!);
+    recent.push(dir);
+    trailing = dir === want ? trailing + 1 : 0;
+  }
+  const change = closes[last]! / closes[last - rule.streak]! - 1;
+  const target = rule.move === null ? null : ((rule.direction === "down" ? -1 : 1) * rule.move) / 100;
+  const matched = trailing >= rule.streak && (target === null || Math.abs(change - target) <= rule.moveTolerance / 100);
+  return { asOf: bars[last]!.date, recent, trailing, change, matched };
+}
+
 /** 一组达标标的的参照：样本数，以及「符合后上涨概率」与「无条件基准」的中位数（小数，0..1）。 */
 export interface RuleReference {
   /** 样本下限达标、尚未按上涨概率阈值筛过的标的数。 */
